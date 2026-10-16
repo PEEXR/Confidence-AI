@@ -1,151 +1,123 @@
-# When Verbalized Confidence Isn't There — pipeline
+# Measurement Validity and Representation Dynamics of Confidence Signals in LLMs
 
-**Elicitation degeneracy, format disagreement, and what survives: a
-measurement-validity study of confidence in small LLMs.**
-
-Single-notebook implementation of [`PLAN.md`](PLAN.md) v3: measure LLM
-confidence three independent ways on the same questions, and study where they
-**disagree**.
+Code, data and outputs for the paper in [`paper/`](paper/). The study measures
+LLM confidence three independent ways on the same questions and asks where the
+signals **disagree**, across 5 Qwen2.5 models × 6 question tiers (30 cells,
+500 questions each).
 
 | Signal | What it reads | Cost per question |
 |---|---|---|
 | **Verbalized** | what the model *says* about its certainty (formats A/B/C) | 3 generations |
 | **Behavioral** | semantic entropy over N=10 resampled answers | 10 generations |
-| **Internal** | logistic probe on hidden states, 5 depth percentiles | 1 forward pass |
+| **Internal** | logistic probe on prompt-boundary hidden states at fixed depth percentiles, predicting the median-split semantic-entropy label | 1 forward pass |
 
-## Headline result
+## Repository map
 
-**The verbalized-confidence axis is largely not measurable in this grid, and the
-analyses that appeared to find effects in it were measuring its absence.**
+```
+paper/
+  confidence_paper.pdf        the paper
+  latex/                      LaTeX source (TMLR style) + figures
+docs/
+  PLAN.md                     pre-registered research plan (v3), hypotheses H0–H4
+  CONFIG.md                   every config knob, what it does, what it costs
+confidence_pipeline.py      the pipeline; source of truth (split into # %% cells)
+confidence_pipeline.ipynb   the runnable notebook, GENERATED from the .py
+run_fine_sweep.py           re-runs the probe stages with 21 depth taps (-> prod500_5pct)
+tools/
+  sync_notebook.py            .py -> .ipynb converter
+  tests/                      unit tests for the pipeline (run_all.py; CPU only)
+confidence_out/
+  prod500/                    pre-registered run: 30 cells, N=500/cell, 5 depth taps
+  prod500_5pct/               follow-up: 21-tap (5% step) probe sweep over the same generations
+```
 
-Re-running the analysis stages over the existing run with the post-audit code
-(`python audit_docs/reanalyse.py`, no GPU) gives:
+## Where each result in the paper comes from
 
-| | |
+`prod500` holds every generation, activation and derived file of the main run;
+`prod500_5pct` holds the 21-tap follow-up (its activations were not kept).
+
+| Paper result | File(s) |
 |---|---|
-| Cells where verbalized confidence is degenerate | **24 of 30** |
-| Format agreement (Gate 2) | **Falsified** — A–C ρ = &minus;0.047 |
-| The one well-calibrated format (B) | **Circular** — ECE = 0.0000 exactly |
-| H3 &mdash; base vs instruct | **Untestable** — 0 matched rows carry both signals |
-| H2 &mdash; quadrant taxonomy | **Not supported** — all 111 cases from 2 of 6 cells |
-| Behavioural entropy vs stated confidence | **4.3&times; the resolution**, full grid coverage |
+| Question bank, splits, dataset composition | `prod500/data/question_bank.json`, `prod500/tables/t1_dataset_composition.csv` |
+| Raw model generations (all stages) | `prod500/raw/{stage}/{model}/{tier}.jsonl` |
+| Grading, accuracy, parse rates | `prod500/derived/graded.parquet`, `prod500/tables/t3_parse_and_accuracy.csv`, `t4_grader_tier_usage.csv` |
+| Gate 1 (195/200 human agreement) | `prod500/tables/gate1_manual_check_sheet.csv` |
+| H0 / Gate 2 (format agreement) | `prod500/derived/h0_gate2.json`, `tables/t5_h0_format_agreement.csv` |
+| H1 (ECE, Brier, Murphy decomposition) | `prod500/derived/h1_calibration.json`, `signals.parquet`, `tables/t6_h1_murphy_decomposition.csv` |
+| H2 (quadrants) | `prod500/derived/h2_quadrants.json`, `quadrants.parquet` |
+| H3 / Gate 4 (base vs instruct) | `prod500/derived/h3_model_delta.json` |
+| Gate 3, probe AUROCs, TF-IDF surface baseline | `{run}/derived/gate3.json`, `probe_sweep.parquet` (`auroc_surface` column) |
+| H4, pre-registered five-tap test | `prod500/derived/h4_depth.json`; permutation p and C1 exclusion in `prod500/derived/h4_sensitivity.json` |
+| H4, 21-tap follow-up (Δ, CI, permutation p, C1 exclusion) | `prod500_5pct/derived/h4_depth.json`, `h4_onsets.parquet` |
+| Multi-level regression (both fits) | `{run}/derived/hierarchical_regression.json` |
+| Figures | `prod500_5pct/figures/` (`.pdf`, `.png`, `.caption.txt`) |
+| Compute (4.78 GPU-hours) | `prod500/derived/compute_ledger.parquet` |
+| Config and provenance | `{run}/meta/config.json`, `provenance.json`, `final_report.json`; `prod500/logs/events.jsonl` |
 
-Nothing below 3B produces a usable verbal signal on any tier, and where it
-survives the model uses three or four distinct values on a 0&ndash;100 scale. The
-three elicitation formats do not correlate with each other. See
-[`audit_docs/FINDINGS.md`](audit_docs/FINDINGS.md) for the full tables.
+`prod500/derived/h4_sensitivity.json` was computed by hand from
+`probe_sweep.parquet` and `gate3.json`, not by the pipeline. Everything else
+under `confidence_out/` is pipeline output.
 
-**One ablation could overturn this.** Three or four distinct values may mean the
-prompt is the binding constraint rather than the model. A coarser scale (0&ndash;10)
-or a logit-based readout at 1.5B would settle whether §1 is a finding about these
-models or about this elicitation. That should run before anything is written up.
+## Headline results
 
-## Unmeasured: the internal signal
+| | Verdict |
+|---|---|
+| Gate 1: human vs automated grading | **Passed**, 97.5% (195/200) |
+| Gate 2 / H0: the three verbal formats agree | **Falsified**: ρ(A–B)=0.126, ρ(A–C)=−0.069, ρ(B–C)=0.247 |
+| H1: calibration ranking Behavioral > Internal > Verbal | **Falsified**: ECE CIs overlap. Behavioral has the highest Murphy resolution (per-signal rows: 0.0759 vs 0.0546 internal, 0.0343 verbal; the paper's complete-case comparison is in its Table 3) |
+| H2: misaligned-confidence quadrants | **Not supported (descriptive only)**: cases concentrate in 1–2 cells |
+| H3: base vs instruct alignment | **Untested**: base-model verbal parsing collapsed, so the pipeline declined to test |
+| H4: probe signal decodable deeper for reasoning than retrieval | **Pre-registered five-tap test passed but fragile**: Δ = +13.6 pp [2.3, 27.3], permutation p = 0.052. A 21-tap follow-up, added after the five-tap results were known, gives Δ = +21.3 pp [9.7, 33.1], p = 0.004 (+12.6 pp excluding C1). At onset the probe fails to beat a prompt-only TF-IDF baseline in 12 of 24 cells |
 
-The depth-of-decodability result &mdash; correctness linearly decodable at roughly
-25% depth, retrieval ceilings 0.84&ndash;0.91 against 0.51&ndash;0.80 for reasoning &mdash;
-was the most robust finding the pipeline produced, and it is currently
-**unmeasured**, not merely stale:
+## Verifying the results
 
-- it was computed from activations captured by the broken tap, which read the
-  last *generated* token rather than the last *prompt* token; and
-- `PROBE_LABEL` now defaults to `"entropy"` rather than `"correct"`, so the probe
-  answers a different question than the one that produced those numbers.
+**Without a GPU.** Everything the paper reports is computed from files in
+`confidence_out/`. The derived files can be checked directly. To recompute
+them, set in `CFG` (cell 3) `OUTPUT_ROOT` to this repo's `confidence_out`,
+`RUN_NAME="prod500"`, and `STAGES` to the analysis stages only
+(`grade`, `entropy`, `probe`, `calibrate`, `stats`, `figures`, `tables`,
+`report`), then run the pipeline. These read the saved generations and
+activations; only the small NLI grader model is loaded, which runs on CPU. The
+outputs are rewritten in place, so `git diff --stat confidence_out` shows
+anything that changed. The 21-tap sweep cannot be recomputed this way: its
+21-tap activations were not kept.
 
-The activation shards are not in the repository, so this cannot be recomputed
-without re-running the grid. Treat the figures above as a hypothesis.
-
-## The 2&times;2, retired as a claim
-
-The epistemic-alignment quadrants are still computed and still reported:
-
-| | Behavioral low | Behavioral high |
-|---|---|---|
-| **Verbal high** | **Performative Certainty** &mdash; stated confidence exceeds sample stability | **Grounded Certainty** |
-| **Verbal low** | **Honest Doubt** | **Excessive Hedging** &mdash; stated confidence under-reports unanimous consensus |
-
-But they are no longer offered as a finding. Four of the six contributing cells
-never cross the 0.5 threshold at all, so they are structurally incapable of
-producing half the taxonomy, and every Performative Certainty case comes from two
-cells. The earlier "hopeful confidence" framing has been retired &mdash; it
-anthropomorphizes, and the result carrying it was cell-determined.
-
-## Audit status
-
-An external audit (`audit_docs/AUDIT.md`) found four blocking defects. All are
-fixed in the code and covered by a mutation-tested suite. The trees in
-`results*/` predate the fixes; `results_repaired/` holds the analysis stages
-re-run over the existing generations with the corrected code.
-
-| Defect | Fix | Results regenerated? |
-|---|---|---|
-| Activation tap read the last **generated** token, not the last prompt token | Dedicated prefill pass, tap frozen before decode; p0 negative control now blocks Gate 3 | ❌ needs a GPU run |
-| Format B's "confidence" was the empirical accuracy of the chosen bucket | B can never be canonical; label-free `Bfix` mapping added; B kept as a supervised reference | ✅ **confirmed** — ECE = 0.0000 exactly |
-| Semantic entropy used raw sample counts; NLI merging skipped math | Sequence log-probs, length-normalised; symbolic equivalence merging; entropy normalised by `N_SAMPLES` | ⚠️ partly — normalisation re-run; log-prob weighting needs a GPU run |
-| H3 / Figure 3 coerced NaN to 0.0 | Indicator built only over rows with both signals present; H3 declines rather than reporting a rate built from missing data | ✅ **confirmed** — 0 testable rows |
-
-**Withdrawn outright, not pending re-measurement: H2 and H3.** The re-analysis
-shows H3 has no testable rows and H2's cases come from two cells. These are not
-weak effects awaiting more data; the axis they were measured on is largely
-absent. See [`audit_docs/FINDINGS.md`](audit_docs/FINDINGS.md).
-
-The verbal half of the analysis needs no GPU and is reproducible now:
+**Unit tests** (CPU only, a few minutes):
 
 ```bash
-python audit_docs/reanalyse.py          # -> results_repaired/
+python tools/tests/run_all.py
 ```
 
-It re-runs the verbal axis, the entropy normalisation and H0–H3 over
-`results/derived/graded.parquet`, which survived the runs. Signal 3 and the
-log-prob weighting need a full production run — see *Quick start*. Set
-`CODE_SHA` in the environment first, or the run will not be traceable to a
-commit.
+They check the activation tap, sequence log-probabilities, semantic-entropy
+clustering, the analysis functions and the gate wiring, and that the notebook
+is in sync with the `.py`. See [`tools/tests/README.md`](tools/tests/README.md).
 
-## Related work
+**Re-running the experiment** needs a GPU with enough memory for Qwen2.5-7B in
+bf16 (see *Hardware* below). Run `confidence_pipeline.ipynb` for the
+pre-registered five-tap run, then `python run_fine_sweep.py` for the 21-tap
+follow-up.
 
-The bare finding that verbalized confidence runs hotter than internal signals
-was published four separate times in 2026, so this pipeline is positioned as a
-**measurement-validity / negative-results** contribution rather than a
-discovery.
+On Windows, set `PYTHONUTF8=1` first. Otherwise Python reads the source as
+cp1252 and the scripts crash with `UnicodeDecodeError`.
 
-- **DECK: A Consistency × Confidence Taxonomy of LLM Hallucinations**
-  ([arXiv:2606.02289](https://arxiv.org/abs/2606.02289), Jun 2026) — a direct
-  structural twin of the quadrant taxonomy: inter-sample consistency ×
-  confidence, four named regimes, 3 models × 4 datasets.
-- **Mahaut et al., ACL 2024** — already compares verbalized confidence,
-  sequence probability, P(True), and hidden-state probes on shared items.
-
-The re-analysis sharpens the positioning rather than softening it. A paper that
-reports *why* a cross-signal comparison of confidence fails — a circular format,
-three elicitations that do not correlate, an axis that is degenerate below 3B —
-is a stronger contribution than one that reports a disagreement measured on that
-axis.
-
-**What is also new here is the base-rate control.** Every published
-cross-signal comparison confounds method signal with item difficulty. This
-pipeline holds difficulty fixed by matching within cells and by a multi-level
-model with cell random intercepts, rather than by deleting cells — see
-`difficulty_matched.json` and `hierarchical_regression.json`.
-
-- **`confidence_pipeline.py` — the source of truth.** Git-diffable, split into
-  `# %%` cells.
-- `confidence_pipeline.ipynb` — the runnable deliverable, **generated from the
-  `.py`**. Do not edit it by hand; edits there are overwritten.
-- **[`CONFIG.md`](CONFIG.md) — every knob, what it does, and what it costs.**
-- `audit_docs/` — the external audit, the repair checklist, and the tests
-  backing it (`python audit_docs/tests/run_all.py`).
-
-### Keeping the two in sync
+## Keeping the `.py` and `.ipynb` in sync
 
 ```bash
-python audit_docs/sync_notebook.py     # .py  ->  .ipynb
+python tools/sync_notebook.py          # .py  ->  .ipynb
+python tools/sync_notebook.py --check  # fails if the notebook is behind
 ```
 
-**Run this after every edit to the `.py`.** Nothing enforces it automatically,
-and the failure is silent and expensive: the notebook is what actually executes
-on molab/Kaggle, so an unsynced repo runs the *old* code while the diff shows
-the new. The converter is verified lossless — regenerating from the pre-repair
-`.py` reproduced the pre-repair notebook byte-for-byte — and is idempotent.
+Run the sync after every edit to the `.py`. The notebook is what executes on
+molab/Kaggle, so an unsynced repo runs the *old* code while the diff shows the
+new. The converter is lossless and idempotent.
+
+## History
+
+Earlier August 2026 runs used an activation tap that read the wrong token, a
+circular Format B and a 13/30-cell grid; they are superseded by `prod500`.
+They and the code audit that found these defects were removed from the
+working tree but remain in git history (e.g. `git show dc3101d:audit_docs/AUDIT.md`).
+The "AUDIT finding N" comments in the pipeline refer to that audit.
 
 ---
 
@@ -155,11 +127,11 @@ the new. The converter is verified lossless — regenerating from the pre-repair
 
 1. Open a notebook, click the specs button in the header, attach the GPU.
 2. Upload `confidence_pipeline.ipynb` (or `confidence_pipeline.py` if you
-   prefer marimo). Run `python audit_docs/sync_notebook.py` first if you have
+   prefer marimo). Run `python tools/sync_notebook.py` first if you have
    touched the `.py`.
-3. Run all cells. Cell 3 ships with `SMOKE = True` — a ~2 minute end-to-end
-   validation on 5 questions/cell.
-4. Set `SMOKE = False` for the real run.
+3. Cell 3 ships with `SMOKE = False` and the `prod500` settings. Set
+   `SMOKE = True` first for a ~2 minute end-to-end validation on 5
+   questions/cell, then switch it back for a real run.
 
 ### Kaggle
 
@@ -169,44 +141,38 @@ Kaggle cannot finish the full grid.
 
 ---
 
-## Hardware reality
+## Hardware
 
 Measured on molab (RTX PRO 6000 Blackwell, 96 GB, sm_120, native bf16).
 
 | N per cell | molab, all 5 models | Kaggle 2×T4, 7B pair only |
 |---|---|---|
 | 100 (pilot) | 0.7 GPU-hr | 23.8 GPU-hr |
-| 1000 (default) | **7.1 GPU-hr** | 238 GPU-hr |
+| 500 (default, `prod500`) | **4.78 GPU-hr measured** | — |
+| 1000 | 7.1 GPU-hr | 238 GPU-hr |
 | 2000 (PLAN §3 target) | 14.2 GPU-hr | 476 GPU-hr |
 
-Two consequences worth stating plainly:
+PLAN §10's compute note is off by roughly an order of magnitude: it omits the
+~14.2 generations per question (3 formats + forced-answer + N=10 sampling +
+greedy extraction) and the CoT token budgets on GSM8K/MATH. Use molab or a
+comparable GPU for anything involving 7B.
 
-1. **PLAN §10's compute note is off by roughly an order of magnitude.** It
-   omits the ~14.2 generations per question (3 formats + forced-answer + N=10
-   sampling + greedy extraction) and the CoT token budgets on GSM8K/MATH.
-   Against a 30 GPU-hr/**week** cap, Kaggle cannot finish the two 7B variants
-   even at pilot size. Use molab for anything involving 7B.
-2. **Blackwell's native bf16 retires standing risk #1** (T4 FP16 non-finite
-   activations, PLAN §16). Measured `nonfinite_frac = 0.0` across all
-   activation shards. The Gate 3 finiteness pre-check still runs — you don't
-   drop a pre-registered control — but it now passes trivially. That belongs
-   in §00 as *"retired by hardware change, not by measurement."*
+Blackwell's native bf16 removed the T4 FP16 non-finite-activation risk (PLAN
+§16): `nonfinite_frac = 0.0` across all activation shards. The Gate 3
+finiteness pre-check still runs.
 
 Qwen2.5-7B is 15.2 GB in bf16 and **will not fit a single 16 GB T4**. On
-molab it fits with 80 GB to spare; on Kaggle it needs `device_map="auto"`
-sharding across both cards, which pipeline-parallelises and idles half the
-compute.
+Kaggle it needs `device_map="auto"` sharding across both cards.
 
 ---
 
 ## The grid
 
-**6 tiers × 5 model variants = 30 cells.** Under the post-audit design,
-`COMMIT_CELLS_OUTSIDE_BAND = True` defaults to committing all cells. Rather than
-deleting cells outside the 25–80% pilot accuracy band (which previously eliminated all of
-R2, R3, and 0.5B), base-rate difficulty is controlled statistically via cell random
-intercepts in the multi-level GLMM (`in_band` / `pilot_accuracy` covariates) and
-within-tier difficulty matching — see `difficulty_matched.json` and
+**6 tiers × 5 model variants = 30 cells.** `COMMIT_CELLS_OUTSIDE_BAND = True`
+commits all cells. Rather than deleting cells outside the 25–80% pilot accuracy
+band, base-rate difficulty is controlled statistically via cell random
+intercepts in the multi-level model (`in_band` / `pilot_accuracy` covariates)
+and within-tier difficulty matching — see `difficulty_matched.json` and
 `t2_cell_commitment.csv`.
 
 | Tier | Source | Family | Answer form | Grader |
@@ -221,58 +187,31 @@ within-tier difficulty matching — see `difficulty_matched.json` and
 Models: Qwen2.5 `0.5B / 1.5B / 3B / 7B`-Instruct (the scaling ladder) plus
 `7B-base` (the H3 post-training contrast).
 
-Questions are a **random sample at a fixed seed** — never the head of a sorted
-dataset — split 60/20/20 train/calibration/test inside each cell. The pilot
-and agreement subsets are drawn from *train only*, so the band gate never
-touches calibration or test (PLAN §14.2).
+Questions are a **random sample at a fixed seed** (20260813), split 60/20/20
+train/calibration/test inside each cell. The pilot and agreement subsets are
+drawn from *train only*, so the band gate never touches calibration or test
+(PLAN §14.2).
 
 ---
 
-## No LLM judge
+## Grading
 
-Grading is deterministic by construction. Every graded row records **which
-tier resolved it**, so the audit trail is inspectable (`t4_grader_tier_usage`).
+Grading is deterministic. Every graded row records **which tier resolved it**
+(`t4_grader_tier_usage`):
 
 ```
 exact / alias  →  numeric  →  symbolic  →  local NLI  →  unresolved
 ```
-
-Measured on the smoke run: `alias_exact 83 · symbolic 90 · numeric 49 ·
-nli 53 · string_fallback 1 · unresolved 0`.
-
-MCQ was considered and rejected: it collapses semantic entropy to a 4-bin
-histogram, replaces the difficulty band with a 25% chance floor, and requires
-fabricating distractors — a new confound in exactly the retrieval-vs-reasoning
-contrast H4 tests.
 
 Models answer in **rigid `KEY: VALUE` lines**, not JSON — far higher
 compliance at 0.5B and on the base model. Responses are *stored* as JSON.
 Parse failure is measured, never raised: `parse_ok` is a per-cell reportable
 degeneracy, not an exception.
 
-A **post-hoc judge** (cell 18) loads Qwen2.5-32B *after* every generation model
-is freed, reads only the saved JSON, and produces a second opinion. Its
-agreement with the deterministic grader is the reported Gate 1 statistic. It
-does **not** replace the manual check sheet.
-
-Measured on the smoke run — 276 items, **96.01% agreement, Gate 1 passes**:
-
-| Grader | n | Agreement |
-|---|---|---|
-| numeric (GSM8K) | 49 | 100% |
-| nli (SimpleQA) | 53 | 100% |
-| alias_exact (PopQA) | 83 | 94.0% |
-| symbolic (MATH) | 90 | 93.3% |
-
-The deterministic tiers are where the disagreement lives: PopQA's alias list
-misses valid surface forms, and sympy equivalence is stricter than semantic
-equivalence. Prioritise those two families when hand-filling the check sheet.
-
-The judge runs **natively in bf16, not quantized** — no quantization kernel
-package is installed on molab, and 96 GB fits a 32B outright. See CONFIG.md
-§ JudgeConfig for the `LOAD="auto"` resolution rules and how to use a 72B-AWQ
-instead. Quantizing the judge would be fine in principle: PLAN §9.1's
-clean-activation rule protects *probed* models, and the judge is never probed.
+An optional **post-hoc judge** (cell 18) loads Qwen2.5-32B after every
+generation model is freed and reads only the saved JSON. It is a second
+automated opinion; Gate 1 closes on the human check sheet
+(`tables/gate1_manual_check_sheet.csv`), not on the judge.
 
 ---
 
@@ -283,14 +222,14 @@ clean-activation rule protects *probed* models, and the judge is never probed.
 | 1 | bootstrap, imports, platform + device detection |
 | 2 | `TIER_SPECS` / `MODEL_SPECS` registries |
 | **3** | **`CFG` — every knob. Nothing below needs editing.** |
-| 4 | paths, provenance (X1), `Checkpoint`, `RunLog` |
+| 4 | paths, provenance, `Checkpoint`, `RunLog` |
 | 5 | question-bank builder + splits |
 | 6–7 | prompts (A/B/C/FORCED/SAMPLE) and `KEY: VALUE` parsers |
 | 8 | graders; 8b: pre-flight compute estimate |
 | 9–11 | model manager, activation hooks, generation engine |
 | 12–13 | stage drivers, band gate, grading, semantic entropy |
 | 14–15 | probe sweep + Gate 3; calibration and scoring rules |
-| 16–17 | signal assembly; H0–H4, quadrants, Omniscience-Index, HLR |
+| 16–17 | signal assembly; H0–H4, quadrants, Omniscience-Index, multi-level regression |
 | 18 | post-hoc judge + Gate 1 manual check sheet |
 | 19–21 | figures, table export, measured compute ledger |
 | 22–23 | `run_pipeline()` and RUN |
@@ -304,43 +243,31 @@ Everything lands under `<OUTPUT_ROOT>/<RUN_NAME>/`:
 ```
 data/         question_bank.json + manifest
 raw/          {stage}/{model}/{tier}.jsonl   <- every generation, resumable
-activations/  {model}__{tier}.npz            <- 5 percentile taps, float32
+activations/  {model}__{tier}.npz            <- one tap per PERCENTILES entry, float32
               + .finiteness.json             <- Gate 3 pre-check
 derived/      graded · entropy · probe_sweep · signals · quadrants
               h0_gate2 · h1_calibration · h2_quadrants · h3_model_delta
               h4_depth · gate3 · bucket_mapping · compute_ledger
-figures/      fig1_calibration · fig2_quadrant · fig3_model_delta
-              fig4_depth_prediction · fig5_cell_commitment_grid
-              fig6_signal_correlations      (png + pdf + .caption.txt)
+figures/      fig1_calibration · fig2_quadrant · fig4_depth_prediction
+              fig5_cell_commitment_grid · fig6_signal_correlations
+              (png + pdf + .caption.txt)
 tables/       t1..t15 (csv + parquet + tex) + gate1_manual_check_sheet.csv
 meta/         provenance · config · final_report · run_log_rows.md
 logs/         events.jsonl
 ```
-
-Figures carry a caption naming their `predicted under H#` and the null they'd
-show if falsified. Tables export to LaTeX for direct paper inclusion.
-`meta/run_log_rows.md` is pre-formatted for PLAN.md §17.2.
 
 ---
 
 ## Checkpointing and resume
 
 Every stage is **idempotent and resumable**, keyed by `(qid, variant)`, with
-`fsync` on flush. Re-running a completed stage costs one file read.
+`fsync` on flush. Re-running a completed stage costs one file read. A run can
+span sessions: set `ONLY_MODELS` to a subset, run, then run the rest; the
+question bank and checkpoints are shared.
 
-This is what makes the notebook safe under marimo's reactivity: a reactive
-re-run re-reads checkpoints and skips completed work rather than regenerating.
-It's also what lets a run span sessions — set `ONLY_MODELS` to a subset,
-run, then run the rest; the question bank and checkpoints are shared.
-
-After **every** model finishes, the pipeline drops references, moves the model
-to `meta`, and calls `gc.collect()` + `empty_cache()` + `ipc_collect()`.
-
-Disk is separate: `PURGE_WEIGHTS` is `never` / `after_model` / `after_run`.
-Note that each model is loaded **twice** — once for the pilot pass, then again
-for the real generation stages, because the band gate needs every model's
-pilot before any cell can be committed. The purge therefore fires only on a
-model's final pass; `after_run` clears the whole cache once at the end.
+After every model finishes, the pipeline drops references, moves the model to
+`meta`, and calls `gc.collect()` + `empty_cache()` + `ipc_collect()`. Disk is
+separate: `PURGE_WEIGHTS` is `never` / `after_model` / `after_run`.
 
 ---
 
@@ -348,88 +275,49 @@ model's final pass; `after_run` clears the whole cache once at the end.
 
 | Gate | Fires | Pass rule | Where |
 |---|---|---|---|
-| 1 — grading sanity | before the full pipeline | ≥95% agreement with manual check | `judge_agreement.json` + manual sheet |
+| 1 — grading sanity | before the full pipeline | ≥95% agreement with manual check | manual sheet (+ `judge_agreement.json` if the judge ran) |
 | 2 — format agreement | after the §4 subset | all pairwise Spearman lower CI ≥ 0.6 | `h0_gate2.json` |
 | 3 — probe validity | before trusting §6 | ≥1 percentile AUROC ≥ 0.65, beats shuffle null **and** surface baseline; activations finite | `gate3.json` |
 | 4 — model comparison | before the H3 claim | delta CI excludes 0 + missed-knowledge guard | `h3_model_delta.json` |
-
-Gate 1 is **not** closed by the automated judge alone. Fill in
-`tables/gate1_manual_check_sheet.csv` by hand — the judge is a second
-automated opinion, not a human.
 
 ---
 
 ## Known limitations
 
-- `MODEL_EXEC="resident"` currently plans the same waves as `"sequential"`;
-  the distinction is not yet wired through.
-- `MODEL_REPLICAS > 1` shards tiers across replicas of the same weights. It
-  is **usually the wrong lever** — batched decode is memory-bandwidth bound,
-  so replicas re-read their own weight copies. Raise `BATCH_SIZE` instead.
-- Six config fields are declared but not consumed. See CONFIG.md § Inert.
-- The hierarchical regression falls back to a cluster-robust logit when
+- **Probe label.** `PROBE_LABEL="entropy"` (PLAN §6·5): probes predict the
+  median split of the model's own semantic entropy, not answer correctness.
+  `PROBE_LABEL="correct"` is available as a supervised reference.
+- **At small `N_PER_CELL` the probe stage skips.** It requires ≥20 train and
+  ≥10 calibration rows per cell, so the smoke run logs `probe_skipped` and
+  Gate 3, H1 and H4 come back empty. That is a guard, not a bug.
+- **Difficulty matching needs difficulty variation.** Tiers where every model
+  scores near 0% or 100% are named in `difficulty_matched.json` under
+  `degenerate_tiers`; for them the base-rate adjustment rests on the
+  multi-level model's model × tier random intercept.
+- **Cell size is below the PLAN target.** N=500 per cell vs the PLAN §3 target
+  of 2000.
+- The multi-level regression falls back to a cluster-robust logit when
   `BinomialBayesMixedGLM` fails to converge; check `method` in
   `hierarchical_regression.json` before quoting coefficients.
-- **At small `N_PER_CELL` the probe stage skips.** It requires ≥20 train and
-  ≥10 calibration rows per cell; the smoke default (`N_PER_CELL=5` → 3/1/1
-  after the 60/20/20 split) is far below that, so every cell logs
-  `probe_skipped` and Gate 3, H1 and H4 come back empty. That is a guard, not
-  a bug — a probe fitted on 3 points validated on 1 would report noise as
-  signal. Set `SMOKE = False` and all of it populates.
-- Probe labels now default to `PROBE_LABEL="entropy"` (PLAN §6·5), so the
-  probe tests whether prompt-boundary activations predict multi-sample
-  dispersion. `PROBE_LABEL="correct"` is still available as a documented
-  supervised reference — but with it, two of the three "independent" signals
-  are supervised accuracy predictors and the comparison is not symmetric.
-  When `correct` is used, labels come from the `EXTRACT` variant (the greedy
-  pass whose activations were tapped); if that stage was skipped it falls
-  back to `FORCED` and then to a `SAMPLE` draw, logging
-  `probe_label_fallback` — a `SAMPLE` label is noise relative to its paired
-  activation.
-- **The 25–80% accuracy band no longer deletes cells.** It is recorded as an
-  `in_band` covariate and the base-rate control is applied statistically.
-  Set `COMMIT_CELLS_OUTSIDE_BAND=False` to restore the old behaviour, which
-  removed R2, R3, 0.5B and 5/6 of C3 on the strength of an n=100 pilot.
-- **Difficulty matching needs difficulty variation.** `difficulty_matched_view`
-  bins questions by their cross-model correctness rate within a tier. A tier
-  where every model scores near 0% (or near 100%) has no variation to bin on —
-  which is exactly the regime the 25-80% band used to delete. Those tiers are
-  named in `difficulty_matched.json` under `degenerate_tiers`, and for them the
-  base-rate adjustment rests entirely on the GLMM's model × tier random
-  intercept. Do not report a matched comparison that did not happen.
-- **Grid coverage is the main outstanding gap.** PLAN targets N=2000 per
-  cell; no cell has reached it, and 13/30 cells carry real data. R2, R3 and
-  the 0.5B row now execute, but until they finish, any size-axis claim
-  should be dropped rather than reported from a single tier.
-- **Gate 1 closes on the human check sheet, not the judge.** A `null` verdict
-  in `final_report.json` means unverified — it must not be read as passed.
-  Only `results_v2.5/tables/gate1_manual_check_sheet.csv` is filled (200/200
-  rows, 97.5% agreement); the sheets in `results_v2_flawed/` and
-  `results_prerepair/` are blank. Filled sheets are no longer overwritten by
-  a re-run.
-- The judge needs a quantization kernel package for any AWQ/GPTQ id. Without
-  one it falls back to native bf16, which is why the default is a 32B rather
-  than a 72B.
+- `MODEL_EXEC="resident"` currently plans the same waves as `"sequential"`.
+  Six config fields are declared but not consumed; see
+  [`docs/CONFIG.md`](docs/CONFIG.md) § Inert.
 
 ---
 
 ## Reproducibility
 
 Every derived artefact carries seed, config hash, code SHA, model revision,
-platform, and dtype (PLAN §14.4 / X1). `CFG.hash()` is a 12-char SHA over the
-full config — two runs with the same hash used the same knobs.
+platform and dtype. `CFG.hash()` is a 12-char SHA over the full config — two
+runs with the same hash used the same knobs.
 
-`code_sha` resolves from `$CODE_SHA`, then by walking up from the source file
-for a `.git` directory, and marks the tree `-dirty` when it is. **On
-molab/Kaggle the notebook is uploaded without its repository**, so set the
-environment variable before running:
+`code_sha` resolves from `$CODE_SHA`, then from a `.git` directory above the
+source file. On molab/Kaggle the notebook is uploaded without its repository,
+so set it before running:
 
 ```python
 import os; os.environ["CODE_SHA"] = "<output of git rev-parse --short HEAD>"
 ```
 
-Without it the run records `UNBOUND-nogit`, emits a `RuntimeWarning`, and the
-generated `run_log_rows.md` flags itself as untraceable. Every earlier run
-recorded `nogit`, which is why none of them is bound to a code version.
-After each production run, paste `meta/run_log_rows.md` into PLAN.md §17.2 and
-update §0.
+Without it the run records `UNBOUND-nogit`. The `prod500` run recorded
+`UNBOUND-nogit`; its outputs were committed in `7570841`.
