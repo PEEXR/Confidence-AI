@@ -220,7 +220,13 @@ truncation would remove the close token.
 
 **Identity of `pre_think` across modes.**
 - For Qwen3.5 and Qwen3.8 (at `reasoning_effort="medium"`) the prefix up
-  to `pre_think` is byte-identical in both modes. Under causal attention the `pre_think`
+  to `pre_think` is byte-identical in both modes **on the retrieval tiers
+  (R1–R3) only**. On the CoT tiers (C2–C4) the user turn differs, because the
+  `REASONING:` instruction is suppressed when thinking is on (§3.4); the
+  first GPU smoke run confirmed it (`pre_think` cosine on vs off ≥ 0.999 on
+  R1, 0.72–0.85 on C2/C4). On C-tiers the `pre_think` on − off difference
+  therefore includes the effect of that instruction, like the Gemma caveat
+  below. Under causal attention the `pre_think`
   activations must then be identical up to batching numerics. This is
   pre-registered as a **pipeline positive control** (§7, Gate 5).
 - For Gemma 4, `<|think|>` is in the system prompt when thinking is on, so
@@ -378,8 +384,10 @@ H0, H2 and H4 keep their v3 statements and pass rules, applied per
 
 - **Gate 3 (amended):** the `p0` negative control is blocking on both taps.
 - **Gate 5 — thinking pipeline validity (new, Phase 5A):**
-  1. Qwen3.5 and Qwen3.8 `pre_think` activations are identical across modes (max
-     absolute difference within batching tolerance **[5A]**).
+  1. Qwen3.5 and Qwen3.8 `pre_think` activations are identical across modes
+     on R1–R3, judged by minimum row cosine ≥ **[5A]** (primary; bf16 batching
+     moves single elements by ~0.1 at depth while vectors stay parallel) and
+     max absolute difference (secondary).
   2. The close token is found in ≥ 99% of thinking-on rows, counting
      forced-close rows.
   3. vLLM / HF log-probability parity (§4).
