@@ -7241,47 +7241,65 @@ def fig2_quadrant(cfg: Config, abst: dict) -> None:
 
 
 def fig3_model_delta(h3: dict, cfg: Config) -> None:
-    """Figure 3 — base vs Instruct: unwarranted-stated-confidence rate and
-    missed-knowledge rate.
+    """Figure 3 — base vs instruct, one panel per `cfg.H3_PAIRS` pair: unwarranted-stated-
+    confidence rate and missed-knowledge rate (thinking off, pre_think internal signal).
 
-    Drawn only when H3 is `available`. Before the repair, a base-model rate of
-    0.0 produced entirely by NaN coercion was plotted here as a real bar
-    (AUDIT finding 7); H3 now declines to report rather than plot missing data.
-    """
+    Drawn only when at least one pair is `available`; an untestable pair keeps its panel with
+    the reason, so a missing bar is never mistaken for a zero. Before the repair, a base-model
+    rate of 0.0 produced entirely by NaN coercion was plotted as a real bar (AUDIT finding 7)."""
     apply_style(cfg)
     if not h3.get("available"):
         return
-    apply_style(cfg)
-    fig, ax = plt.subplots(figsize=(cfg.FIG_WIDTH * 0.62, cfg.FIG_WIDTH * 0.42))
+    pairs = list((h3.get("pairs") or {}).items())
+    if not pairs:                                    # v3-shaped result (no `pairs`)
+        pairs = [("|".join(h3.get("pair", ["base", "instruct"])), h3)]
+    n = len(pairs)
+    fig, axes = plt.subplots(1, n, figsize=(cfg.FIG_WIDTH * (0.42 + 0.2 * n), cfg.FIG_WIDTH * 0.42),
+                             squeeze=False, sharey=True)
     groups = ["unwarranted stated\nconfidence", "missed knowledge"]
-    base = [h3.get("unwarranted_rate_base", h3.get("hopeful_rate_base", np.nan)),
-            (h3.get("missed_knowledge_rate", {}) or {}).get("qwen2.5-7b-base", np.nan)]
-    inst = [h3.get("unwarranted_rate_instruct", h3.get("hopeful_rate_instruct", np.nan)),
-            (h3.get("missed_knowledge_rate", {}) or {}).get("qwen2.5-7b-instruct", np.nan)]
     x = np.arange(len(groups))
     w = 0.34
-    ax.bar(x - w / 2, base, w * 0.94, color=PALETTE[0], edgecolor=SURFACE, linewidth=1.4, label="7B base")
-    ax.bar(x + w / 2, inst, w * 0.94, color=PALETTE[1], edgecolor=SURFACE, linewidth=1.4, label="7B Instruct")
-    d = h3.get("delta_base_minus_instruct", {})
-    if np.isfinite(d.get("lo", np.nan)):
-        ax.errorbar(x[0], base[0], yerr=[[max(base[0] - (inst[0] + d["lo"]), 0)],
-                                         [max((inst[0] + d["hi"]) - base[0], 0)]],
-                    fmt="none", ecolor=INK2, elinewidth=1.2, capsize=3, zorder=4)
-    for xi, v in zip(np.concatenate([x - w / 2, x + w / 2]), base + inst):
-        if np.isfinite(v):
-            ax.text(xi, v, f"{v:.2f}", ha="center", va="bottom", color=INK2, fontsize=7.4)
-    ax.set_xticks(x)
-    ax.set_xticklabels(groups)
-    ax.set(ylabel="rate (test split)", title="Post-training delta (H3)")
-    ax.grid(axis="x", visible=False)
-    ax.legend(loc="upper right")
+    for k, (name, r) in enumerate(pairs):
+        ax = axes[0][k]
+        a_, b_ = (r.get("pair") or name.split("|"))[:2]
+        if not r.get("available"):
+            ax.text(0.5, 0.5, f"untestable\n{r.get('reason', '')}"[:160], ha="center", va="center",
+                    wrap=True, color=INK2, fontsize=7.4, transform=ax.transAxes)
+            ax.set(title=f"{short_model_name(a_)} vs {short_model_name(b_)}")
+            ax.set_xticks([])
+            continue
+        mkr = r.get("missed_knowledge_rate", {}) or {}
+        base = [r.get("unwarranted_rate_base", r.get("hopeful_rate_base", np.nan)), mkr.get(a_, np.nan)]
+        inst = [r.get("unwarranted_rate_instruct", r.get("hopeful_rate_instruct", np.nan)), mkr.get(b_, np.nan)]
+        base = [np.nan if v is None else v for v in base]
+        inst = [np.nan if v is None else v for v in inst]
+        ax.bar(x - w / 2, base, w * 0.94, color=PALETTE[0], edgecolor=SURFACE, linewidth=1.4,
+               label=short_model_name(a_))
+        ax.bar(x + w / 2, inst, w * 0.94, color=PALETTE[1], edgecolor=SURFACE, linewidth=1.4,
+               label=short_model_name(b_))
+        d = r.get("delta_base_minus_instruct", {})
+        if np.isfinite(d.get("lo", np.nan)) and np.isfinite(base[0]) and np.isfinite(inst[0]):
+            ax.errorbar(x[0], base[0], yerr=[[max(base[0] - (inst[0] + d["lo"]), 0)],
+                                             [max((inst[0] + d["hi"]) - base[0], 0)]],
+                        fmt="none", ecolor=INK2, elinewidth=1.2, capsize=3, zorder=4)
+        for xi, v in zip(np.concatenate([x - w / 2, x + w / 2]), base + inst):
+            if np.isfinite(v):
+                ax.text(xi, v, f"{v:.2f}", ha="center", va="bottom", color=INK2, fontsize=7.4)
+        ax.set_xticks(x)
+        ax.set_xticklabels(groups)
+        ax.set(title=f"{short_model_name(a_)} vs {short_model_name(b_)}")
+        ax.grid(axis="x", visible=False)
+        ax.legend(loc="upper right")
+    axes[0][0].set_ylabel("rate (test split)")
+    fig.suptitle("Post-training delta (H3)", fontsize=9)
     fig.tight_layout()
     save_fig(fig, "fig3_model_delta", cfg,
              "Figure 3 — rate of unwarranted stated confidence (Performative Certainty) and "
-             "missed-knowledge rate, Qwen2.5-7B base vs Instruct, over questions where BOTH a "
-             "verbalized and a behavioral/internal value exist. Descriptive trade-off: "
-             "instruction tuning shifts asserted-confidence disagreement and forced-answer "
-             "recoverability together. Null: overlapping bars.")
+             "missed-knowledge rate, base vs instruct, one panel per H3 pair (thinking off), over "
+             "questions where BOTH a verbalized and a behavioral/internal value exist. Descriptive "
+             "trade-off: instruction tuning shifts asserted-confidence disagreement and "
+             "forced-answer recoverability together. Null: overlapping bars. Untestable pairs show "
+             "their reason instead of bars.")
 
 
 def fig4_depth_curves(sweep: pd.DataFrame, cfg: Config) -> None:
