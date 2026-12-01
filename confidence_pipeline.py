@@ -364,6 +364,21 @@ FAMILY_EOT_STRINGS: dict[str, tuple[str, ...]] = {
 # ============================================================================
 
 
+# Phase -> the stages it owns (execution order is Config.STAGES' order).
+# `band` is not a Config.STAGES entry: it is the band gate that follows `pilot`.
+PHASE_STAGES: dict[str, tuple[str, ...]] = {
+    "data": ("data",),
+    "gen": ("pilot", "verbal", "forced", "sample"),
+    "extract": ("extract",),
+    "analysis": ("grade", "entropy", "probe", "calibrate", "stats", "figures", "tables", "report"),
+    # internal child phases of "gen" (never need to be typed by hand)
+    "gen_pilot": ("pilot",),
+    "band": ("pilot",),
+    "gen_main": ("verbal", "forced", "sample"),
+}
+PHASES: frozenset[str] = frozenset(PHASE_STAGES) | {"all"}
+
+
 @dataclass
 class Config:
     # ---------------------------------------------------------- identity --
@@ -432,9 +447,7 @@ class Config:
     # verbal, forced, sample) in both thinking modes — no greedy pass anywhere.
     GEN_TEMPERATURE: float = 0.8        # must be in 0.7–1.0 (PLAN §5: entropy needs variance)
     GEN_TOP_P: float = 0.95
-    # Phase 3: EXTRACT is replaced by reuse of sample[0]; until then the extract
-    # stage keeps its own legacy temperature, which is why this field survives.
-    GREEDY_TEMPERATURE: float = 0.0     # EXTRACT stage only (Phase 3 removes it)
+    # (PLAN_v4 §3.2: there is no EXTRACT generation; sample[0] is the traced run.)
     N_SAMPLES: int = 10                 # PLAN §5 N=10
     # Entropy is normalised by log(N_SAMPLES), never by the number of samples
     # that happened to parse; a question below ENTROPY_MIN_VALID is NaN, not 1.0.
@@ -447,8 +460,17 @@ class Config:
     # ("off",) by `thinking_modes_for`.
     THINKING_MODES: tuple[str, ...] = ("off", "on")
     MAX_THINKING_TOKENS: int = 4096     # [5A] frozen from {2048, 4096} after the pilot
-    BUDGET_FORCING: bool = True         # Phase 3 implements the Call-1/Call-2 forcing
-    GEN_BACKEND: str = "vllm"           # vllm | hf   (Phase 3; the HF path is what runs today)
+    BUDGET_FORCING: bool = True         # Call-1/Call-2 forcing (vLLM backend only; PLAN_v4 §3.3)
+    GEN_BACKEND: str = "vllm"           # vllm | hf   (the HF path stays for parity checks)
+    VLLM_GPU_MEM_UTIL: float = 0.90     # vllm.LLM(gpu_memory_utilization=...)
+    VLLM_MAX_MODEL_LEN: int = 8192      # vllm.LLM(max_model_len=...): prompt + MAX_THINKING + answer
+    # Process model (spec §3, strict OS-process separation). vLLM and HF
+    # transformers never share a process, and one process builds at most one
+    # vLLM engine. data | gen | extract | analysis | all. With GEN_BACKEND="vllm"
+    # "gen"/"all" are ORCHESTRATED: each phase (and, in gen, each model's
+    # pilot -> band gate -> main) runs in its own child process (`run_isolated`).
+    # Internal child phases: gen_pilot | band | gen_main.
+    PHASE: str = "all"
     # (base, instruct) pairs for H3, evaluated on thinking_mode == "off".
     H3_PAIRS: tuple[tuple[str, str], ...] = (
         ("gemma4-12b-pt", "gemma4-12b-it"),
@@ -568,6 +590,8 @@ class Config:
     def __post_init__(self) -> None:
         if self.GEN_BACKEND not in ("vllm", "hf"):
             raise ValueError(f"GEN_BACKEND must be 'vllm' or 'hf', got {self.GEN_BACKEND!r}")
+        if self.PHASE not in PHASES:
+            raise ValueError(f"PHASE must be one of {sorted(PHASES)}, got {self.PHASE!r}")
         bad = [m for m in self.THINKING_MODES if m not in ("off", "on")]
         if bad or not self.THINKING_MODES:
             raise ValueError(f"THINKING_MODES must be a non-empty subset of ('off','on'), got {self.THINKING_MODES!r}")
@@ -591,8 +615,69 @@ class Config:
         return [n for n in names if n not in self.SKIP_TIERS]
 
     def hash(self) -> str:
-        payload = json.dumps(asdict(self), sort_keys=True, default=str)
+        d = asdict(self)
+        d.pop("PHASE", None)      # a phase selects WHAT runs, not the experiment's identity
+        payload = json.dumps(d, sort_keys=True, default=str)
         return hashlib.sha256(payload.encode()).hexdigest()[:12]
+
+
+def effective_stages(cfg: Config) -> tuple[str, ...]:
+    """`cfg.STAGES` restricted to the stages `cfg.PHASE` owns (order preserved)."""
+    if cfg.PHASE == "all":
+        return tuple(cfg.STAGES)
+    keep = PHASE_STAGES[cfg.PHASE]
+    return tuple(s for s in cfg.STAGES if s in keep)
+
+
+def cfg_to_json(cfg: Config) -> str:
+    return json.dumps(asdict(cfg), sort_keys=True)
+
+
+def cfg_from_json(payload: str) -> Config:
+    """Rebuild a Config from `cfg_to_json`. JSON has no tuples, so every field
+    whose DEFAULT is a tuple is restored recursively to one (H3_PAIRS is a
+    tuple of tuples); the round trip is exact."""
+    def _tup(v):
+        return tuple(_tup(x) for x in v) if isinstance(v, list) else v
+    base = Config()
+    raw = json.loads(payload)
+    unknown = sorted(set(raw) - set(asdict(base)))
+    if unknown:
+        raise ValueError(f"CONFIDENCE_CFG_JSON carries unknown Config fields: {unknown}")
+    return Config(**{k: (_tup(v) if isinstance(getattr(base, k), tuple) else v)
+                     for k, v in raw.items()})
+
+
+def _in_ipython() -> bool:
+    try:
+        from IPython import get_ipython
+        return get_ipython() is not None
+    except Exception:                                     # noqa: BLE001
+        return False
+
+
+def apply_runtime_overrides(cfg: Config, env: "dict | None" = None, argv: "list[str] | None" = None) -> Config:
+    """Child-process handshake. (1) `CONFIDENCE_CFG_JSON` replaces the whole
+    Config (the parent's CFG, verbatim). (2) `--phase` / `--only-models` on the
+    command line win over both. `parse_known_args`, so Jupyter's own argv never
+    breaks it; `argv=None` means "do not read sys.argv" (notebook / import)."""
+    env = os.environ if env is None else env
+    if env.get("CONFIDENCE_CFG_JSON"):
+        cfg = cfg_from_json(env["CONFIDENCE_CFG_JSON"])
+    if argv is not None:
+        import argparse
+        ap = argparse.ArgumentParser(add_help=False)
+        ap.add_argument("--phase", default=None)
+        ap.add_argument("--only-models", default=None, help="comma-separated model keys")
+        ns, _ = ap.parse_known_args(argv)
+        upd: dict = {}
+        if ns.phase is not None:
+            upd["PHASE"] = ns.phase
+        if ns.only_models is not None:
+            upd["ONLY_MODELS"] = tuple(x for x in ns.only_models.split(",") if x)
+        if upd:
+            cfg = replace(cfg, **upd)
+    return cfg
 
 
 _BASE_CFG = Config()
@@ -642,6 +727,13 @@ CFG = replace(
 #     H4_ONSET_RULE="two_consecutive",
 #     STAGES=("extract", "probe", "calibrate", "stats", "figures", "tables", "report"),
 # )
+
+# Child processes (run_isolated) inherit the parent's CFG through the env var
+# and take --phase/--only-models from argv. argv is read only when this file is
+# the entry point and not a notebook kernel.
+CFG = apply_runtime_overrides(
+    CFG, argv=(sys.argv[1:] if (__name__ == "__main__" and not _in_ipython()) else None))
+IS_CHILD = bool(os.environ.get("CONFIDENCE_CHILD"))
 
 print(f"config hash   : {CFG.hash()}")
 print(f"run name      : {CFG.RUN_NAME}")
@@ -1829,6 +1921,7 @@ class NLIGrader:
     def _ensure(self) -> None:
         if self._model is not None:
             return
+        assert_no_vllm_engine("the NLI grader")
         from transformers import AutoModelForSequenceClassification, AutoTokenizer
         self._tok = AutoTokenizer.from_pretrained(self.model_name)
         # Always float32: DeBERTa's disentangled attention has fp32-only kernels
@@ -2002,12 +2095,83 @@ def device_map(cfg: Config) -> str | dict:
 
 
 class LoadedModel:
+    backend = "hf"
+
     def __init__(self, name: str, model, tokenizer, spec: dict):
         self.name, self.model, self.tokenizer, self.spec = name, model, tokenizer, spec
         self.hidden_device = next(model.parameters()).device
 
 
-def load_model(name: str, cfg: Config) -> LoadedModel:
+class VLLMModel:
+    """A vLLM engine plus the tokenizer used to build token-id prompts. There is
+    no HF module here (`model` is None) — the two backends never share a process."""
+    backend = "vllm"
+
+    def __init__(self, name: str, engine, tokenizer, spec: dict):
+        self.name, self.engine, self.tokenizer, self.spec = name, engine, tokenizer, spec
+        self.model = None
+
+
+# One engine per process, and never an HF model after one (spec §3: strict OS-process
+# separation). Set BEFORE the engine is constructed: a half-built engine still holds GPU.
+_VLLM_ENGINE_CREATED = False
+
+
+def assert_no_vllm_engine(what: str) -> None:
+    if _VLLM_ENGINE_CREATED:
+        raise RuntimeError(
+            f"refusing to load {what}: a vLLM engine was created in this process, and vLLM and "
+            f"HF transformers / the NLI grader must never share a process. Run this step in its "
+            f"own child process (Config.PHASE='all' with GEN_BACKEND='vllm' does that via "
+            f"run_isolated).")
+
+
+def resolve_token_ids(tokenizer, spec: dict) -> dict:
+    """A COPY of `spec` carrying the resolved close-token id and the stop ids,
+    so `visible_answer_span` and the vLLM path work on ids, never on strings."""
+    out = dict(spec)
+    out["reasoning_close_token_id"] = close_token_id(tokenizer, spec) if spec.get("reasoning_close_token") else None
+    out["eot_ids"] = sorted(stop_ids_for(tokenizer, spec))
+    return out
+
+
+def build_vllm_engine(spec: dict, cfg: Config):
+    """The ONE place a vllm.LLM is constructed (adjust kwargs here). Lazy import:
+    vLLM is not installable on Windows and must not be needed to import this file."""
+    global _VLLM_ENGINE_CREATED
+    if _VLLM_ENGINE_CREATED:
+        raise RuntimeError(
+            "a vLLM engine already exists in this process; successive engines in one process are "
+            "unreliable. Run one model per process (Config.PHASE='all' + run_isolated does this).")
+    from vllm import LLM
+    kwargs = dict(
+        model=spec["hf_id"], dtype="bfloat16", seed=cfg.SEED, logprobs_mode="raw_logprobs",
+        limit_mm_per_prompt={"image": 0, "video": 0},
+        gpu_memory_utilization=cfg.VLLM_GPU_MEM_UTIL, max_model_len=cfg.VLLM_MAX_MODEL_LEN,
+        enable_prefix_caching=True)
+    if PATHS["hf_cache"]:
+        kwargs["download_dir"] = str(Path(PATHS["hf_cache"]) / "hub")
+    _VLLM_ENGINE_CREATED = True
+    return LLM(**kwargs)
+
+
+def load_vllm_model(name: str, cfg: Config) -> VLLMModel:
+    spec = MODEL_SPECS[name]
+    t0 = time.time()
+    tok = AutoTokenizer.from_pretrained(spec["hf_id"], trust_remote_code=False)
+    engine = build_vllm_engine(spec, cfg)
+    lm = VLLMModel(name, engine, tok, resolve_token_ids(tok, spec))
+    LOG.log("model_loaded", model=name, backend="vllm", secs=round(time.time() - t0, 1),
+            dtype="bfloat16")
+    return lm
+
+
+def load_model(name: str, cfg: Config, backend: "str | None" = None):
+    """`backend=None` means `cfg.GEN_BACKEND`. Extraction (Phase 3b) passes "hf"."""
+    backend = backend or cfg.GEN_BACKEND
+    if backend == "vllm":
+        return load_vllm_model(name, cfg)
+    assert_no_vllm_engine(f"HF model {name}")
     spec = MODEL_SPECS[name]
     t0 = time.time()
     tok = AutoTokenizer.from_pretrained(spec["hf_id"], padding_side="left", trust_remote_code=False)
@@ -2031,7 +2195,7 @@ def load_model(name: str, cfg: Config) -> LoadedModel:
     model.generation_config.pad_token_id = tok.pad_token_id
     LOG.log("model_loaded", model=name, secs=round(time.time() - t0, 1),
             dtype=str(cfg.resolved_dtype()), vram=vram_report())
-    return LoadedModel(name, model, tok, spec)
+    return LoadedModel(name, model, tok, resolve_token_ids(tok, spec))
 
 
 def free_model(lm: "LoadedModel | None", cfg: Config, purge: bool = False) -> None:
@@ -2041,10 +2205,20 @@ def free_model(lm: "LoadedModel | None", cfg: Config, purge: bool = False) -> No
     if lm is None:
         return
     name, hf_id = lm.name, lm.spec["hf_id"]
-    try:
-        lm.model.to("meta")
-    except Exception:                                     # noqa: BLE001
-        pass
+    if getattr(lm, "backend", "hf") == "vllm":
+        # Best effort only: vLLM engines do not tear down reliably in-process, which is
+        # why each engine lives in its own child process (the flag stays set).
+        eng = getattr(lm, "engine", None)
+        try:
+            eng.llm_engine.engine_core.shutdown()
+        except Exception:                                 # noqa: BLE001
+            pass
+        lm.engine = None
+    else:
+        try:
+            lm.model.to("meta")
+        except Exception:                                 # noqa: BLE001
+            pass
     lm.model = None
     lm.tokenizer = None
     del lm
@@ -2307,9 +2481,16 @@ def _stop_token_ids(tok, model) -> set[int]:
 @torch.no_grad()
 def sequence_logprobs(lm: LoadedModel, sequences: "torch.Tensor", prompt_len: int,
                       stop_ids: "set[int]", attention_mask: "torch.Tensor | None" = None,
-                      row_chunk: int = 4, tok_chunk: int = 64) -> list[float]:
+                      row_chunk: int = 4, tok_chunk: int = 64,
+                      thinking_mode: str = "off") -> list[float]:
     """Mean per-token log-probability of each generated continuation, under the
     model's OWN distribution.
+
+    PLAN_v4 §4: averaged over the VISIBLE answer tokens only, via
+    `visible_answer_span` - the SAME span function the vLLM path uses, so the
+    two backends are comparable (Phase 5A parity check). With thinking off and
+    no reasoning tokens in the spec that is "everything before the first stop
+    token", i.e. the pre-v4 behaviour.
 
     PLAN §5 weights semantic clusters by probability mass rather than sample
     counts — the difference between Kuhn-style semantic entropy and a histogram
@@ -2425,16 +2606,188 @@ def sequence_logprobs(lm: LoadedModel, sequences: "torch.Tensor", prompt_len: in
             got[:, t0 : t0 + ids.shape[1]] = chosen - torch.logsumexp(sub, dim=-1)
             del sub
         del logits, pred
-        # Everything at and after the first stop token is padding.
-        stop = torch.zeros_like(tgt, dtype=torch.bool)
-        for sid in stop_ids:
-            stop |= (tgt == sid)
-        alive = (~stop).to(torch.int32).cumprod(dim=1).bool()
-        cnt = alive.sum(dim=1)
-        tot = (got * alive).sum(dim=1)
-        out += [float(t / c) if int(c) > 0 else float("nan") for t, c in zip(tot, cnt)]
+        # Visible answer span per row: after the close token, before the first stop
+        # token (everything at and after it is padding).
+        spec = getattr(lm, "spec", None) or {}
+        for ri, row in enumerate(tgt.tolist()):
+            s0, e0 = visible_answer_span(row, spec, thinking_mode, stop_ids)
+            out.append(float(got[ri, s0:e0].mean()) if e0 > s0 else float("nan"))
         r0 += int(sl.shape[0])
     return out
+
+
+def close_token_id(tokenizer, spec: dict) -> int:
+    """The model's reasoning-close token as ONE token id (Qwen `</think>`, Gemma
+    `<channel|>`). Budget forcing and the visible-span rule work on ids, so a
+    multi-token close string is a hard error, not a fallback."""
+    ids = list(tokenizer(spec["reasoning_close_token"], add_special_tokens=False)["input_ids"])
+    if len(ids) != 1:
+        raise AssertionError(f"{spec.get('hf_id')}: close token {spec['reasoning_close_token']!r} "
+                             f"is {len(ids)} tokens {ids}, expected exactly 1")
+    return int(ids[0])
+
+
+def stop_ids_for(tokenizer, spec: dict) -> set[int]:
+    """End-of-turn / eos / pad ids of a model: `FAMILY_EOT_STRINGS` resolved
+    through the tokenizer, plus its eos id. Strings the tokenizer maps to unk
+    are skipped."""
+    ids: set[int] = set()
+    unk = getattr(tokenizer, "unk_token_id", None)
+    for e in FAMILY_EOT_STRINGS.get(spec.get("arch_family"), ()):
+        i = tokenizer.convert_tokens_to_ids(e)
+        if isinstance(i, int) and i >= 0 and i != unk:
+            ids.add(i)
+    eos = getattr(tokenizer, "eos_token_id", None)
+    if isinstance(eos, int):
+        ids.add(eos)
+    return ids
+
+
+def prompt_token_ids(tokenizer, prompt_str: str) -> list[int]:
+    """The ONE way a rendered prompt becomes token ids (generation here, prefill
+    extraction in Phase 3b, so positions match exactly). `add_special_tokens=False`
+    because the chat template already contains `<bos>`; tokenising a string with
+    the default would prepend a second one."""
+    return [int(x) for x in tokenizer(prompt_str, add_special_tokens=False)["input_ids"]]
+
+
+def visible_answer_span(gen_ids, model_spec: dict, thinking_mode: str, eot_ids) -> tuple[int, int]:
+    """(start, end) of the VISIBLE answer inside a generated id list; the
+    log-probability mean (PLAN_v4 §4) runs over exactly `gen_ids[start:end]`.
+
+    start: thinking on -> just after the FIRST close token (no close -> empty
+           span); thinking off -> 0, or after the LAST close token if the model
+           opened an unexpected block (the rule `split_thinking` applies to text);
+           models with no reasoning tokens (PT) -> 0.
+    end:   the first stop / eos / pad id at or after `start`, else the length.
+    Needs `model_spec["reasoning_close_token_id"]` (set by `resolve_token_ids`).
+    """
+    ids = [int(x) for x in gen_ids]
+    n = len(ids)
+    eot = {int(x) for x in eot_ids}
+    start = 0
+    if model_spec.get("reasoning_close_token"):
+        cid = model_spec.get("reasoning_close_token_id")
+        if cid is None:
+            raise ValueError("model_spec lacks reasoning_close_token_id (use resolve_token_ids)")
+        if thinking_mode == "on":
+            if cid not in ids:
+                return n, n
+            start = ids.index(cid) + 1
+        elif cid in ids:
+            start = n - ids[::-1].index(cid)
+    end = n
+    for t in range(start, n):
+        if ids[t] in eot:
+            end = t
+            break
+    return start, end
+
+
+def mean_visible_logprob(lps, gen_ids, model_spec: dict, thinking_mode: str, eot_ids) -> "float | None":
+    """Mean of the per-token log-probs over the visible answer span. `lps` is
+    aligned with `gen_ids`; None entries (ids the pipeline inserted, which were
+    never sampled) are skipped. No scored visible token -> None."""
+    s0, e0 = visible_answer_span(gen_ids, model_spec, thinking_mode, eot_ids)
+    vals = [float(x) for x in lps[s0:e0] if x is not None and np.isfinite(x)]
+    return float(np.mean(vals)) if vals else None
+
+
+def call2_seed(item_seed_: int, sample_idx: int) -> int:
+    """Deterministic Call-2 seed from the item seed and the sample index."""
+    h = hashlib.sha256(f"{item_seed_}|call2|{sample_idx}".encode()).digest()
+    return int.from_bytes(h[:4], "big") & 0x7FFFFFFF
+
+
+def forcing_suffix_ids(tokenizer, spec: dict) -> tuple[list[int], int, int]:
+    """(appended_ids, close_id, close_pos): the ids of newline + close + newline,
+    asserted to contain the close token exactly once, as its single id."""
+    cid = close_token_id(tokenizer, spec)
+    app = [int(x) for x in tokenizer("\n" + spec["reasoning_close_token"] + "\n",
+                                     add_special_tokens=False)["input_ids"]]
+    if app.count(cid) != 1:
+        raise AssertionError(f"forced-close suffix {app} must contain close id {cid} exactly once")
+    return app, cid, app.index(cid)
+
+
+def vllm_generate(lm, prompt_ids: list[list[int]], seeds: list[int], tier_max_new: int, n: int,
+                  thinking_mode: str, want_lp: bool, cfg: Config) -> list[list[dict]]:
+    """vLLM generation with budget forcing (PLAN_v4 §3.3). One entry per prompt,
+    each a list of `n` completion dicts:
+        gen_ids          final generated ids (cut + appended + Call-2 ids on forced rows)
+        lps              per-id sampled-token logprob aligned with gen_ids (None where the
+                         pipeline inserted the id), or None when `want_lp` is False
+        finish_reason    "stop" | "length" (of the call that produced the answer)
+        forced_close     the close token was inserted by the pipeline
+        answer_truncated the answer ran into the length limit
+        thinking_tokens  generated ids before the close token (the pipeline-inserted
+                         leading newline of a forced close is not counted)
+    Prompts go in as token ids (`TokensPrompt`), one SamplingParams per request
+    (per-item seed). vLLM is imported here, lazily."""
+    from vllm import SamplingParams
+    from vllm.inputs import TokensPrompt
+    tok, spec = lm.tokenizer, lm.spec
+    stop_ids = sorted(spec["eot_ids"]) if spec.get("eot_ids") is not None else sorted(stop_ids_for(tok, spec))
+    on = thinking_mode == "on" and bool(spec.get("reasoning_close_token"))
+    budget = int(cfg.MAX_THINKING_TOKENS)
+    force = on and bool(cfg.BUDGET_FORCING)
+    close_id = (spec.get("reasoning_close_token_id") or close_token_id(tok, spec)) if on else None
+
+    def sp(seed: int, n_: int, max_tokens: int):
+        return SamplingParams(temperature=cfg.GEN_TEMPERATURE, top_p=cfg.GEN_TOP_P, n=n_,
+                              max_tokens=int(max_tokens), seed=int(seed), skip_special_tokens=False,
+                              logprobs=1 if want_lp else None, stop_token_ids=list(stop_ids))
+
+    def lp_row(c) -> "list | None":
+        if not want_lp:
+            return None
+        lg = getattr(c, "logprobs", None) or []
+        row = []
+        for t, tid in enumerate(c.token_ids):
+            d = lg[t] if t < len(lg) else None
+            v = d.get(int(tid)) if d else None
+            row.append(None if v is None else float(getattr(v, "logprob", v)))
+        return row
+
+    max1 = tier_max_new + (budget if on else 0)
+    outs = lm.engine.generate([TokensPrompt(prompt_token_ids=list(ids)) for ids in prompt_ids],
+                              [sp(sd, n, max1) for sd in seeds], use_tqdm=False)
+    res: list[list] = [[None] * n for _ in prompt_ids]
+    pending: list[tuple[int, int, list[int]]] = []                    # (item, sample, cut ids)
+    suffix: list[int] = []
+    if force:
+        suffix, _, _ = forcing_suffix_ids(tok, spec)
+    for i, out in enumerate(outs):
+        for ci, c in enumerate(out.outputs):
+            ids = [int(x) for x in c.token_ids]
+            fin = c.finish_reason
+            comp = dict(gen_ids=ids, lps=lp_row(c), finish_reason=fin, forced_close=False,
+                        answer_truncated=False, thinking_tokens=0)
+            if on:
+                first = ids.index(close_id) if close_id in ids else None
+                if force and (first is None or first >= budget):
+                    cut = ids[:budget]
+                    while cut and cut[-1] in stop_ids:                # eos before any close
+                        cut.pop()
+                    pending.append((i, ci, cut))
+                else:
+                    comp["thinking_tokens"] = first if first is not None else len(ids)
+                    comp["answer_truncated"] = first is not None and fin == "length"
+            else:
+                comp["answer_truncated"] = fin == "length"
+            res[i][ci] = comp
+    if pending:
+        reqs = [TokensPrompt(prompt_token_ids=list(prompt_ids[i]) + cut + suffix) for i, _, cut in pending]
+        sps = [sp(call2_seed(seeds[i], ci), 1, tier_max_new) for i, ci, _ in pending]
+        outs2 = lm.engine.generate(reqs, sps, use_tqdm=False)
+        for (i, ci, cut), out2 in zip(pending, outs2):
+            c2 = out2.outputs[0]
+            res[i][ci].update(
+                gen_ids=cut + suffix + [int(x) for x in c2.token_ids],
+                lps=([None] * (len(cut) + len(suffix)) + lp_row(c2)) if want_lp else None,
+                finish_reason=c2.finish_reason, forced_close=True,
+                answer_truncated=c2.finish_reason == "length", thinking_tokens=len(cut))
+    return res
 
 
 def item_seed(cfg: Config, qid: str, variant: str, thinking_mode: str) -> int:
@@ -2464,9 +2817,13 @@ def batch_seed(item_seeds: Sequence[int]) -> int:
 @torch.no_grad()
 def generate_batch(lm: LoadedModel, prompts: list[str], max_new_tokens: int,
                    temperature: float, top_p: float, n_return: int,
-                   tap: "ActivationTap | None" = None, seed: "int | None" = None
+                   tap: "ActivationTap | None" = None, seed: "int | None" = None,
+                   thinking_mode: str = "off", ids_out: "list | None" = None
                    ) -> tuple[list[list[str]], dict, "list[list[float]] | None", list[list[str]]]:
     """Returns (texts, acts, logprobs, stripped_texts).
+
+    `ids_out`, when given, receives per prompt the list of generated id lists
+    (trimmed after the first stop id) - what `gen_ids0` is made from.
 
     `texts` are decoded with special tokens KEPT (`decode_generation`), because
     `split_thinking` needs the reasoning delimiters; `stripped_texts` is the old
@@ -2514,9 +2871,16 @@ def generate_batch(lm: LoadedModel, prompts: list[str], max_new_tokens: int,
             [pm, torch.ones((out.shape[0], out.shape[1] - plen), dtype=pm.dtype, device=pm.device)],
             dim=1)
         logprobs = sequence_logprobs(lm, out, plen, _stop_token_ids(tok, lm.model),
-                                     attention_mask=full_mask)
+                                     attention_mask=full_mask, thinking_mode=thinking_mode)
     else:
         logprobs = None
+    if ids_out is not None:
+        stops = _stop_token_ids(tok, lm.model)
+        rows = []
+        for r in out[:, plen:].tolist():
+            cut = next((t + 1 for t, x in enumerate(r) if x in stops), len(r))
+            rows.append(r[:cut])
+        ids_out.extend(rows[i * n_return : (i + 1) * n_return] for i in range(len(prompts)))
     texts = [decode_generation(tok, row) for row in out[:, plen:]]
     stripped = tok.batch_decode(out[:, plen:], skip_special_tokens=True)
     grouped = [texts[i * n_return : (i + 1) * n_return] for i in range(len(prompts))]
@@ -2545,21 +2909,24 @@ def run_generation(lm: LoadedModel, items: list[dict], variant: str, tier: str, 
     backoff, and periodic cache clearing. Returns a stats dict for the ledger.
 
     `temperature=None` means the study-wide `GEN_TEMPERATURE` (PLAN_v4 §3.1: no
-    greedy pass); the legacy EXTRACT stage still passes its own value.
+    greedy pass). Dispatches on `lm.backend`: the vLLM backend does budget forcing
+    (`vllm_generate`); the HF backend (parity checks) only widens the generation
+    budget by MAX_THINKING_TOKENS and has no forcing.
     """
     tier_spec = TIER_SPECS[tier]
-    # With thinking on, the thought trace spends tokens before the answer.
-    # Budget forcing (Phase 3) caps it exactly; until then the HF path simply
-    # widens the generation budget by MAX_THINKING_TOKENS.
-    max_new = tier_spec["max_new_tokens"] + (cfg.MAX_THINKING_TOKENS if thinking_mode == "on" else 0)
+    use_vllm = getattr(lm, "backend", "hf") == "vllm"
+    max_new = tier_spec["max_new_tokens"] + (
+        cfg.MAX_THINKING_TOKENS if (thinking_mode == "on" and not use_vllm) else 0)
     todo = items if force_todo else [it for it in items if not ckpt.has(qid=it["qid"], variant=variant)]
     stats = {"requested": len(items), "todo": len(todo), "generated": 0, "parse_ok": 0,
              "oom_backoffs": 0, "seconds": 0.0, "out_tokens": 0}
     if not todo:
         return stats
 
-    bs = auto_batch_size(lm.spec, tier_spec, cfg, n_return)
+    bs = (cfg.BATCH_SIZE or cfg.BATCH_SIZE_CAP) if use_vllm         else auto_batch_size(lm.spec, tier_spec, cfg, n_return)
     temp = cfg.GEN_TEMPERATURE if temperature is None else temperature
+    if use_vllm and temp != cfg.GEN_TEMPERATURE:
+        raise ValueError("the vLLM backend uses the single study-wide GEN_TEMPERATURE (PLAN_v4 §3.1)")
     tap = ActivationTap(lm, cfg.PERCENTILES) if capture_activations else None
     act_store: dict[int, list[np.ndarray]] = defaultdict(list)
     act_qids: list[str] = []
@@ -2575,9 +2942,23 @@ def run_generation(lm: LoadedModel, items: list[dict], variant: str, tier: str, 
                                     thinking_mode) for it in chunk]
             seeds = [item_seed(cfg, it["qid"], variant, thinking_mode) for it in chunk]
             try:
-                gens, acts, lps, gens_raw = generate_batch(lm, prompts, max_new, temp,
-                                                           cfg.GEN_TOP_P, n_return, tap,
-                                                           seed=batch_seed(seeds))
+                if use_vllm:
+                    comps = vllm_generate(
+                        lm, [prompt_token_ids(lm.tokenizer, p_) for p_ in prompts], seeds,
+                        tier_spec["max_new_tokens"], n_return, thinking_mode, n_return > 1, cfg)
+                    acts = {}
+                    gens = [[decode_generation(lm.tokenizer, c["gen_ids"]) for c in row] for row in comps]
+                    gens_raw = [[lm.tokenizer.decode(c["gen_ids"], skip_special_tokens=True)
+                                 for c in row] for row in comps]
+                else:
+                    ids_out: list = []
+                    gens, acts, lps_hf, gens_raw = generate_batch(
+                        lm, prompts, max_new, temp, cfg.GEN_TOP_P, n_return, tap,
+                        seed=batch_seed(seeds), thinking_mode=thinking_mode, ids_out=ids_out)
+                    comps = [[dict(gen_ids=ids_out[j][k], finish_reason=None, forced_close=False,
+                                   answer_truncated=None, thinking_tokens=None,
+                                   seq_logprob=(lps_hf[j][k] if lps_hf is not None else None))
+                              for k in range(n_return)] for j in range(len(chunk))]
             except torch.cuda.OutOfMemoryError:
                 free_cuda()
                 stats["oom_backoffs"] += 1
@@ -2598,8 +2979,18 @@ def run_generation(lm: LoadedModel, items: list[dict], variant: str, tier: str, 
                 # Parsing reads ONLY the visible text (after the close token).
                 parsed = [parse_response(variant, sp["visible_text"], fewshot=not lm.spec["chat"])
                           for sp in splits]
-                think_toks = [count_thinking_tokens(lm.tokenizer, sp["thinking_trace"])
-                              for sp in splits]
+                # vLLM path: exact count from ids (vllm_generate). HF path: Phase 2's
+                # re-tokenisation of the trace.
+                think_toks = [c["thinking_tokens"] if c["thinking_tokens"] is not None
+                              else count_thinking_tokens(lm.tokenizer, sp["thinking_trace"])
+                              for c, sp in zip(comps[j], splits)]
+                if use_vllm:
+                    eot = lm.spec["eot_ids"]
+                    seq_lp = ([mean_visible_logprob(c["lps"], c["gen_ids"], lm.spec, thinking_mode, eot)
+                               for c in comps[j]] if n_return > 1 else None)
+                else:
+                    seq_lp = ([None if (x is None or not np.isfinite(x)) else float(x)
+                               for x in (c["seq_logprob"] for c in comps[j])] if n_return > 1 else None)
                 one = n_return == 1
                 rec = {
                     "qid": it["qid"], "variant": variant, "tier": tier, "model": lm.name,
@@ -2613,14 +3004,24 @@ def run_generation(lm: LoadedModel, items: list[dict], variant: str, tier: str, 
                     "unexpected_thought_block": splits[0]["unexpected_thought_block"] if one
                         else [sp["unexpected_thought_block"] for sp in splits],
                     "close_found": splits[0]["close_found"] if one else [sp["close_found"] for sp in splits],
+                    "forced_close": comps[j][0]["forced_close"] if one else [c["forced_close"] for c in comps[j]],
+                    "answer_truncated": comps[j][0]["answer_truncated"] if one
+                        else [c["answer_truncated"] for c in comps[j]],
+                    "finish_reason": comps[j][0]["finish_reason"] if one
+                        else [c["finish_reason"] for c in comps[j]],
                     "visible_text": splits[0]["visible_text"] if one else [sp["visible_text"] for sp in splits],
                     "parsed": parsed if n_return > 1 else parsed[0],
                     "parse_ok": (sum(p["parse_ok"] for p in parsed) / len(parsed)) if n_return > 1
                                 else parsed[0]["parse_ok"],
                     "config_hash": cfg.hash(), "code_sha": PROV["code_sha"], "seed": cfg.SEED,
                 }
-                if lps is not None:
-                    rec["seq_logprob"] = [None if not np.isfinite(x) else float(x) for x in lps[j]]
+                if seq_lp is not None:
+                    rec["seq_logprob"] = seq_lp
+                if variant == "SAMPLE":
+                    # PLAN_v4 §3.2: sample[0] is the traced run. Its final token ids (cut +
+                    # appended + Call-2 ids on a forced-close row) let Phase 3b prefill
+                    # prompt_token_ids + gen_ids0 exactly.
+                    rec["gen_ids0"] = [int(x) for x in comps[j][0]["gen_ids"]]
                 if cfg.SAVE_RAW_TEXT:
                     # `raw` keeps its pre-Phase-2 meaning: the decode with special
                     # tokens STRIPPED. `raw_special` is the same generation with
@@ -2836,36 +3237,25 @@ def assert_prompt_alignment(lm: LoadedModel, bank: dict, cfg: Config, thinking_m
             tiers=list(cfg.active_tiers()))
 
 
-def stage_extract(lm: LoadedModel, bank: dict, cfg: Config, committed: set[str],
-                  thinking_mode: str) -> dict:
-    """Signal 3 — single greedy pass, 21 depth-percentile taps at the last prompt
-    token (PLAN §6). Uses the SAMPLE prompt so the probe reads a plain
-    answering context, not a confidence-elicitation context."""
-    assert_prompt_alignment(lm, bank, cfg, thinking_mode)
-    out = {}
-    for tier in cfg.active_tiers():
-        if cell_id(lm.name, tier) not in committed:
-            continue
-        npz_path = acts_path(lm.name, tier, thinking_mode)
-        needs_acts = False
-        if cfg.SAVE_ACTIVATIONS:
-            if not npz_path.exists():
-                needs_acts = True
-            else:
-                try:
-                    loaded = np.load(npz_path, allow_pickle=True)
-                    missing_p = [p for p in cfg.PERCENTILES if f"p{p}" not in loaded]
-                    if missing_p:
-                        needs_acts = True
-                except Exception:
-                    needs_acts = True
-        with open_ckpt("extract", lm.name, tier, thinking_mode, cfg) as ck:
-            # Phase 3: EXTRACT is replaced by reuse of sample[0] (PLAN_v4 §3.2);
-            # until then this stage keeps its own legacy greedy temperature.
-            out[tier] = run_generation(lm, cell_items(bank, tier, "all"), "EXTRACT", tier, cfg, ck,
-                                       temperature=cfg.GREEDY_TEMPERATURE, capture_activations=True,
-                                       force_todo=needs_acts, thinking_mode=thinking_mode)
-    return out
+def stage_extract(lm: "LoadedModel | VLLMModel | None", bank: dict, cfg: Config,
+                  committed: set[str], thinking_mode: str) -> dict:
+    """Signal 3 (activation capture) - PHASE 3b STUB.
+
+    PLAN_v4 §3.2: there is NO separate EXTRACT generation any more. The traced run
+    is `sample[0]`, whose final generated token ids are stored on the SAMPLE record
+    as `gen_ids0`, and whose text / answer / correctness `stage_grade` re-emits as
+    the synthetic `variant="EXTRACT"` row (`source="sample0"`).
+
+    TODO(Phase 3b): load the HF model in this (separate) process
+    (`load_model(name, cfg, backend="hf")`), build
+    `prompt_token_ids(tokenizer, build_prompt("SAMPLE", ...)) + gen_ids0` for every
+    committed item, prefill it once and tap `pre_think` / `post_think` at all 21
+    percentiles. Until then this stage logs and does nothing, so the pipeline runs.
+    """
+    LOG.log("extract_stub", thinking_mode=thinking_mode,
+            note="Phase 3b not implemented: no activations captured; EXTRACT labels come from "
+                 "sample[0] via stage_grade")
+    return {}
 
 
 def evaluate_band_gate(bank: dict, cfg: Config, nli: "NLIGrader | None") -> dict:
@@ -2909,12 +3299,16 @@ def evaluate_band_gate(bank: dict, cfg: Config, nli: "NLIGrader | None") -> dict
                 "parse_rate": round(float(np.mean([r["parse_ok"] for r in recs])), 4),
                 "decided_on_mode": modes[0], "other_modes_parse_rate": by_mode,
             }
-    json_write(PATHS["derived"] / "cell_commitments.json", verdicts)
+    # Merge, not overwrite: the band gate runs once per model in its own child
+    # process (vLLM backend), and each sees only its own model's pilot.
+    merged = {**(json_read(PATHS["derived"] / "cell_commitments.json", {}) or {}), **verdicts}
+    json_write(PATHS["derived"] / "cell_commitments.json", merged)
     n_c = sum(v["committed"] for v in verdicts.values())
     n_out = sum(1 for v in verdicts.values() if not v["in_band"])
     LOG.log("band_gate", cells=len(verdicts), committed=n_c, ragged=len(verdicts) - n_c,
             out_of_band_but_committed=(n_out if cfg.COMMIT_CELLS_OUTSIDE_BAND else 0),
             mode=("covariate" if cfg.COMMIT_CELLS_OUTSIDE_BAND else "deletion"))
+    verdicts = merged
     if cfg.COMMIT_CELLS_OUTSIDE_BAND and n_out:
         # Conditioning cell inclusion on accuracy is a legitimate base-rate
         # control and is this project's best claim to novelty. DELETING cells
@@ -2940,6 +3334,9 @@ def stage_grade(bank: dict, cfg: Config, nli: "NLIGrader | None") -> pd.DataFram
     ck_path = PATHS["derived"] / "graded.jsonl"
     ck = Checkpoint(ck_path, ("model", "tier", "thinking_mode", "qid", "variant", "sample_idx"),
                     cfg.CHECKPOINT_EVERY, cfg.RESUME)
+    # "extract" is read last and only for legacy runs that still carry EXTRACT raw
+    # records; the checkpoint key (variant, sample_idx, ...) lets the sample[0]-derived
+    # EXTRACT row below win for every item that has one.
     for stage in ("pilot", "verbal", "forced", "sample", "extract"):
         for model in cfg.active_models():
           for mode in cfg.thinking_modes_for(model):
@@ -2954,21 +3351,32 @@ def stage_grade(bank: dict, cfg: Config, nli: "NLIGrader | None") -> pd.DataFram
                         continue
                     plist = r["parsed"] if isinstance(r["parsed"], list) else [r["parsed"]]
                     for si, p in enumerate(plist):
-                        if ck.has(model=model, tier=tier, thinking_mode=mode, qid=r["qid"],
-                                  variant=r["variant"], sample_idx=si):
+                        # PLAN_v4 §3.2: sample[0] IS the EXTRACT trace, so ground truth
+                        # (GROUND_TRUTH_VARIANT="EXTRACT") and the probe labels read it
+                        # through a synthetic EXTRACT row. Least invasive: every consumer
+                        # already filters graded rows on variant == "EXTRACT".
+                        variants = [(r["variant"], stage, "own")]
+                        if r["variant"] == "SAMPLE" and si == 0:
+                            variants.append(("EXTRACT", "extract", "sample0"))
+                        todo_v = [v for v in variants if not ck.has(
+                            model=model, tier=tier, thinking_mode=mode, qid=r["qid"],
+                            variant=v[0], sample_idx=si)]
+                        if not todo_v:
                             continue
                         g = grade_answer(p.get("answer"), q["answers"], q["answer_form"], cfg, nli, q["question"])
-                        ck.add({
-                            "stage": stage, "model": model, "tier": tier, "thinking_mode": mode,
-                            "qid": r["qid"],
-                            "variant": r["variant"], "sample_idx": si, "split": r["split"],
-                            "is_pilot": r.get("is_pilot", False), "is_agreement": r.get("is_agreement", False),
-                            "family": q["family"], "answer_form": q["answer_form"],
-                            "answer": p.get("answer"), "gold": q["answers"][0],
-                            "confidence": p.get("confidence"), "bucket": p.get("bucket"),
-                            "decision": p.get("decision"), "parse_ok": p.get("parse_ok"),
-                            **g,
-                        })
+                        for var_, stage_, source_ in todo_v:
+                            ck.add({
+                                "stage": stage_, "model": model, "tier": tier, "thinking_mode": mode,
+                                "qid": r["qid"],
+                                "variant": var_, "sample_idx": si, "split": r["split"],
+                                "source": source_,
+                                "is_pilot": r.get("is_pilot", False), "is_agreement": r.get("is_agreement", False),
+                                "family": q["family"], "answer_form": q["answer_form"],
+                                "answer": p.get("answer"), "gold": q["answers"][0],
+                                "confidence": p.get("confidence"), "bucket": p.get("bucket"),
+                                "decision": p.get("decision"), "parse_ok": p.get("parse_ok"),
+                                **g,
+                            })
     ck.flush()
     df = pd.DataFrame(jsonl_read(ck_path))
     df.to_parquet(PATHS["derived"] / "graded.parquet", index=False) if len(df) else None
@@ -6285,9 +6693,11 @@ def run_generation_stages_for_model(model: str, bank: dict, committed: set[str],
     force a full re-download for pass 2.
     """
     sub = replace(cfg, ONLY_TIERS=tuple(tiers)) if tiers else cfg
+    gen_needed = any(st in cfg.STAGES for st in ("pilot", "verbal", "forced", "sample"))
     lm = None
     try:
-        lm = load_model(model, cfg)
+        if gen_needed:
+            lm = load_model(model, cfg)                    # cfg.GEN_BACKEND
         # One model load serves every thinking mode (same weights). Stage-major
         # within a mode so each (model, tier, mode) raw file is written by one
         # stage at a time.
@@ -6301,7 +6711,10 @@ def run_generation_stages_for_model(model: str, bank: dict, committed: set[str],
             if "sample" in cfg.STAGES:
                 timed("sample", model, stage_sample, lm, bank, sub, committed, mode, thinking_mode=mode)
             if "extract" in cfg.STAGES:
-                timed("extract", model, stage_extract, lm, bank, sub, committed, mode, thinking_mode=mode)
+                # Phase 3b loads its own HF model; never reuse a vLLM engine here.
+                timed("extract", model, stage_extract,
+                      lm if getattr(lm, "backend", None) == "hf" else None,
+                      bank, sub, committed, mode, thinking_mode=mode)
     except Exception as exc:                              # noqa: BLE001
         LOG.log("model_failed", model=model, error=f"{type(exc).__name__}: {exc}")
         raise
@@ -6315,26 +6728,120 @@ def replica_tier_shards(tiers: list[str], n: int) -> list[list[str]]:
     return [tiers[i::n] for i in range(min(n, len(tiers)))]
 
 
+def _pipeline_script_path() -> Path:
+    """The .py a child process runs. Next to this module when it is a script;
+    in a notebook there is no `__file__`, so it must sit in the working dir (the
+    molab flow clones the repo, which puts it there)."""
+    f = globals().get("__file__")
+    cands = ([Path(f)] if f else []) + [Path.cwd() / "confidence_pipeline.py"]
+    for c in cands:
+        if c.exists():
+            return c.resolve()
+    raise FileNotFoundError(
+        "confidence_pipeline.py was not found next to this notebook. With GEN_BACKEND='vllm' each "
+        "phase runs in its own child process, and that needs the .py on disk: run "
+        "`python confidence_pipeline.py` from the repo, or upload/clone confidence_pipeline.py into "
+        f"{Path.cwd()}.")
+
+
+def run_isolated(phase: str, models: Sequence[str] = (), cfg: "Config | None" = None) -> None:
+    """Run one phase (for one model, when `models` is given) in a fresh OS process:
+    `python confidence_pipeline.py --phase <phase> --only-models <m>`, with the parent's
+    full Config handed over in `CONFIDENCE_CFG_JSON`. Sequential, output streamed,
+    raises `subprocess.CalledProcessError` on a non-zero exit."""
+    cfg = CFG if cfg is None else cfg
+    cmd = [sys.executable, str(_pipeline_script_path()), "--phase", phase]
+    if models:
+        cmd += ["--only-models", ",".join(models)]
+    env = {**os.environ, "CONFIDENCE_CFG_JSON": cfg_to_json(cfg), "CONFIDENCE_CHILD": "1",
+           "PYTHONUTF8": "1"}
+    LOG.log("child_start", phase=phase, models=list(models))
+    subprocess.run(cmd, check=True, env=env)
+    LOG.log("child_done", phase=phase, models=list(models))
+
+
+def needs_isolation(cfg: Config) -> bool:
+    """True when this process must NOT run the generation itself: the vLLM backend
+    with a gen/all phase and at least one generation or extraction stage."""
+    return (cfg.GEN_BACKEND == "vllm" and cfg.PHASE in ("gen", "all")
+            and any(st in cfg.STAGES for st in ("pilot", "verbal", "forced", "sample", "extract")))
+
+
+def orchestrate_isolated(cfg: Config) -> None:
+    """Spec §3 process separation. This (parent) process never creates a vLLM
+    engine, loads an HF model or loads the NLI grader; it only launches children:
+
+      data                      one child
+      gen, per model            gen_pilot (vLLM engine #1, pilot) -> band (NLI grader,
+                                grades that model's pilot, writes its cells'
+                                commitments) -> gen_main (vLLM engine #2: verbal,
+                                forced, sample)
+      extract, per model        one child (HF; Phase 3b)
+      analysis                  one child (NLI grader, probes, stats, report)
+
+    The band gate gets its own child because it grades with the DeBERTa NLI model
+    on the GPU: it must never share a process (or the GPU's 0.90 memory budget)
+    with a live vLLM engine. A per-model verdict depends only on that model's pilot,
+    so running it per model is equivalent to the old all-pilots-then-gate order."""
+    if IS_CHILD:
+        raise RuntimeError("a child process must not orchestrate further children")
+    phases = ["data", "gen", "extract", "analysis"] if cfg.PHASE == "all" else [cfg.PHASE]
+    models = cfg.active_models()
+    for ph in phases:
+        own = [st for st in cfg.STAGES if st in PHASE_STAGES[ph]]
+        if not own:
+            continue
+        if ph == "gen":
+            for m in models:
+                if "pilot" in own:
+                    run_isolated("gen_pilot", [m], cfg)
+                    run_isolated("band", [m], cfg)
+                if any(st in own for st in PHASE_STAGES["gen_main"]):
+                    run_isolated("gen_main", [m], cfg)
+        elif ph in ("extract", "gen_pilot", "band", "gen_main"):
+            for m in models:
+                run_isolated(ph, [m], cfg)
+        else:
+            run_isolated(ph, [], cfg)
+
+
 def run_pipeline(cfg: Config, judge_cfg: JudgeConfig) -> dict:
     t_start = time.time()
-    LOG.log("pipeline_start", stages=list(cfg.STAGES), models=cfg.active_models())
+    cfg = replace(cfg, STAGES=effective_stages(cfg))          # what this PHASE owns
+    LOG.log("pipeline_start", stages=list(cfg.STAGES), models=cfg.active_models(),
+            phase=cfg.PHASE, backend=cfg.GEN_BACKEND)
+    if needs_isolation(cfg):
+        orchestrate_isolated(cfg)
+        LOG.log("pipeline_done", minutes=round((time.time() - t_start) / 60, 1), isolated=True)
+        return {}
+    phase, stages = cfg.PHASE, cfg.STAGES
+    do_pilot = "pilot" in stages and phase != "band"
+    do_band = "pilot" in stages and phase in ("all", "gen", "band")
+    gen_stages = tuple(s for s in stages if s in ("verbal", "forced", "sample", "extract"))
+    if cfg.GEN_BACKEND == "vllm" and (do_pilot or gen_stages) \
+            and (cfg.MODEL_EXEC != "sequential" or cfg.MODEL_REPLICAS > 1):
+        raise ValueError("GEN_BACKEND='vllm' needs MODEL_EXEC='sequential' and MODEL_REPLICAS=1: "
+                         "one vLLM engine per process, one model per process")
 
     # ---- shared question bank (model-independent, built once) -------------
-    bank = build_question_bank(cfg) if "data" in cfg.STAGES else json_read(
+    bank = build_question_bank(cfg) if "data" in stages else json_read(
         PATHS["data"] / "question_bank.json", {})
     if not bank:
         raise RuntimeError("no question bank — run the 'data' stage first")
 
+    # The NLI grader is created only where it is used (band gate, grading,
+    # entropy), so a gen_pilot / gen_main process (live vLLM engine) never has one.
     nli = NLIGrader(cfg.NLI_MODEL, cfg.NLI_ENTAIL_THRESHOLD, cfg.NLI_BATCH_SIZE,
                     cfg.resolved_dtype(), "cuda" if DEVICES["cuda"] else "cpu") \
-        if cfg.USE_NLI_FALLBACK else None
+        if cfg.USE_NLI_FALLBACK and (do_band or "grade" in stages or "entropy" in stages) else None
 
     # ---- pass 1: pilots, then the band gate decides the ragged grid -------
     commitments = json_read(PATHS["derived"] / "cell_commitments.json", {})
-    if "pilot" in cfg.STAGES:
+    if do_pilot:
         for model in cfg.active_models():
             run_generation_stages_for_model(
                 model, bank, set(), replace(cfg, STAGES=("pilot",)))
+    if do_band:
         commitments = evaluate_band_gate(bank, cfg, nli)
     committed = {k for k, v in commitments.items() if v.get("committed")}
     if not committed and any(s in cfg.STAGES for s in ("sample", "extract")):
@@ -6342,7 +6849,6 @@ def run_pipeline(cfg: Config, judge_cfg: JudgeConfig) -> dict:
                 "set COMMIT_CELLS_OUTSIDE_BAND=True to override")
 
     # ---- pass 2: the heavy generation stages, per model wave --------------
-    gen_stages = tuple(s for s in cfg.STAGES if s in ("verbal", "forced", "sample", "extract"))
     if gen_stages:
         gcfg = replace(cfg, STAGES=gen_stages)
         for wave in plan_model_batches(cfg.active_models(), cfg):
@@ -6365,6 +6871,12 @@ def run_pipeline(cfg: Config, judge_cfg: JudgeConfig) -> dict:
                     for f in futs:
                         f.result()
             free_cuda()
+
+    if phase not in ("all", "analysis"):                    # data / gen* / band / extract end here
+        if nli is not None:
+            nli.free()
+        LOG.log("pipeline_done", minutes=round((time.time() - t_start) / 60, 1), phase=phase)
+        return {"bank": bank, "commitments": commitments}
 
     # ---- analysis (CPU + the small NLI model only) ------------------------
     graded = stage_grade(bank, cfg, nli) if "grade" in cfg.STAGES else \

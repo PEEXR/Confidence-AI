@@ -97,6 +97,14 @@ bf16 (see *Hardware* below). Run `confidence_pipeline.ipynb` for the
 pre-registered five-tap run, then `python run_fine_sweep.py` for the 21-tap
 follow-up.
 
+**Process model (vLLM backend).** With `GEN_BACKEND="vllm"` (Linux GPU only),
+`python confidence_pipeline.py` runs each phase (`data`, `gen`, `extract`,
+`analysis`) and, within `gen`, each model's pilot, band gate and main generation
+in a separate child process, because vLLM, HF transformers and the NLI grader
+must not share a process. Select a phase or model by hand with
+`--phase <data|gen|extract|analysis>` and `--only-models <key>[,<key>]`. In a
+notebook the `.py` has to be present next to it. See `docs/CONFIG.md`.
+
 On Windows, set `PYTHONUTF8=1` first. Otherwise Python reads the source as
 cp1252 and the scripts crash with `UnicodeDecodeError`.
 

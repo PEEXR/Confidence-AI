@@ -14,7 +14,7 @@ tree = ast.parse((ROOT/"confidence_pipeline.py").read_text())
 ns = {"torch": torch, "np": np, "Any": Any, "Callable": Callable, "Sequence": Sequence,
       "LoadedModel": object}
 for n in tree.body:
-    if isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name in ("sequence_logprobs","_stop_token_ids"):
+    if isinstance(n, (ast.FunctionDef, ast.ClassDef)) and n.name in ("sequence_logprobs","_stop_token_ids","visible_answer_span"):
         exec(compile(ast.Module([n], []), "<x>", "exec"), ns)
 seq_lp, stop_ids_fn = ns["sequence_logprobs"], ns["_stop_token_ids"]
 

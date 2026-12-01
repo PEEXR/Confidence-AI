@@ -19,6 +19,7 @@ TESTS = [
     ("test_config.py", "reasoning extension Phase 0 — seeding guard, inert fields, MODEL_EXEC"),
     ("test_graders.py", "reasoning extension Phase 1 — math grader hardening, tier set"),
     ("test_thinking.py", "reasoning extension Phase 2 — thinking toggles, split_thinking, registry"),
+    ("test_vllm_backend.py", "reasoning extension Phase 3a — vLLM backend, budget forcing, visible-span logprobs, sample[0] EXTRACT, process separation"),
 ]
 fails = []
 
