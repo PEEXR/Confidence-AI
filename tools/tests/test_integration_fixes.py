@@ -51,5 +51,35 @@ for n in tree.body:
 kw = {k.arg: ast.literal_eval(k.value) for k in smoke_call.keywords if isinstance(k.value, ast.Constant)}
 check("SMOKE sets ENTROPY_MIN_VALID <= N_SAMPLES", kw.get("ENTROPY_MIN_VALID", 8) <= kw["N_SAMPLES"], kw)
 
+# ---- 3. ActivationTap.arm validates positions on the mask's device ------------------------------
+# First GPU smoke run (Molab, qwen3.5-0.8b): extract_taps builds `positions` on CPU while the
+# attention mask is on cuda:0, and arm()'s bounds check compared them -> "Expected all tensors
+# to be on the same device". CPU-only CI cannot reproduce a device mismatch, so: run the real
+# mixed-device case when CUDA exists, otherwise assert the source moves positions first.
+print("3. ActivationTap.arm: positions moved to the attention mask's device before validation")
+import ast as _ast, re as _re
+_src = (Path(__file__).resolve().parents[2] / "confidence_pipeline.py").read_text(encoding="utf-8")
+_cls = next(n for n in _ast.parse(_src).body if isinstance(n, _ast.ClassDef) and n.name == "ActivationTap")
+_arm = next(n for n in _cls.body if isinstance(n, _ast.FunctionDef) and n.name == "arm")
+_arm_src = _ast.get_source_segment(_src, _arm)
+check("arm moves positions to attention_mask.device",
+      bool(_re.search(r"positions\s*=\s*positions\.long\(\)\.to\(attention_mask\.device\)", _arm_src)))
+try:
+    import torch as _torch
+    if _torch.cuda.is_available():
+        _ns = {"torch": _torch, "np": __import__("numpy"), "Any": object, "Sequence": list, "LoadedModel": object}
+        for _n in _ast.parse(_src).body:
+            if isinstance(_n, _ast.FunctionDef) and _n.name in ("last_prompt_index", "percentile_layers"):
+                exec(compile(_ast.Module([_n], []), "<x>", "exec"), _ns)
+        exec(compile(_ast.Module([_cls], []), "<x>", "exec"), _ns)
+        _tap = object.__new__(_ns["ActivationTap"])
+        _mask = _torch.ones((2, 5), dtype=_torch.long, device="cuda")
+        _tap.arm(_mask, _torch.tensor([[1, 3], [0, 4]]))          # positions on CPU
+        check("arm accepts CPU positions with a CUDA mask", True)
+    else:
+        print("   (no CUDA here: real mixed-device check skipped; source check above covers it)")
+except Exception as _e:  # noqa: BLE001
+    check("arm accepts CPU positions with a CUDA mask", False, repr(_e))
+
 print("\n" + ("ALL PASSED" if not fails else "FAILED: " + ", ".join(fails)))
 sys.exit(1 if fails else 0)

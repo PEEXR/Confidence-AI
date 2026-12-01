@@ -25,7 +25,10 @@ export CODE_SHA=$(git rev-parse HEAD)          # pipeline records it in provenan
 echo $CODE_SHA                                  # paste this in your report
 export HF_TOKEN=hf_xxx                          # optional: none of the 10 repos was gated in Dec 2026, but a token avoids download rate limits
 pip install "vllm==<PIN-ME>"                    # PIN: the vLLM release that supports Qwen3.5/3.8 + Gemma 4 on Blackwell; write the version down
-pip install "transformers>=5.15" flash-linear-attention causal-conv1d
+pip install "transformers>=5.15" accelerate flash-linear-attention causal-conv1d
+# Verified on Molab (Dec 2026): vllm 0.34.0 / torch 2.14.0+cu130 / transformers 5.22.2 / fla 0.6.0.
+# causal-conv1d did not build from source there (sm_120); transformers then uses its torch
+# fallback for the Qwen short convolution - correct, slower HF extraction only.
 ```
 
 Verify (all four lines must print without error):

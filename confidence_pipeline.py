@@ -53,10 +53,20 @@ if not Path("confidence_out/prod500/data/question_bank.json").exists() and not P
 
 
 def _pip(*pkgs):
-    subprocess.run(
-        [sys.executable, "-m", "pip", "install", "-q", "--no-input", *pkgs],
-        check=False,
-    )
+    # A `uv venv` has no pip module, so `python -m pip` fails silently there (first
+    # Molab run: `accelerate` was never installed). Fall back to uv, targeting this
+    # interpreter explicitly so UV_PYTHON / VIRTUAL_ENV in the environment can't redirect it.
+    has_pip = importlib.util.find_spec("pip") is not None
+    if has_pip:
+        cmd = [sys.executable, "-m", "pip", "install", "-q", "--no-input", *pkgs]
+    else:
+        import shutil as _sh
+        uv = _sh.which("uv")
+        if uv is None:
+            print(f"cannot install {pkgs}: no pip in this interpreter and no uv on PATH")
+            return
+        cmd = [uv, "pip", "install", "--python", sys.executable, *pkgs]
+    subprocess.run(cmd, check=False)
 
 
 _REQUIRED = {
@@ -2566,7 +2576,10 @@ class ActivationTap:
         which is why RIGHT padding is required for them) captures those tokens instead of the last prompt token and
         makes every captured array [batch, n_positions, hidden]."""
         if positions is not None:
-            positions = positions.long()
+            # Validate on the mask's device: extract_taps builds `positions` on CPU
+            # while the mask lives on the model's device (crashed the first GPU run).
+            # The capture hook moves positions to each layer's own device anyway.
+            positions = positions.long().to(attention_mask.device)
             lens = attention_mask.long().sum(-1)
             if positions.shape[0] != attention_mask.shape[0] or bool((positions < 0).any())                     or bool((positions >= lens.unsqueeze(1)).any()):
                 raise RuntimeError("ActivationTap.arm: a position falls outside its row's real tokens")
