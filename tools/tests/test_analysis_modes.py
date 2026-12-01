@@ -233,6 +233,15 @@ check("H1 complete-case drops rows missing any signal",
 check("H1 single-mode frame still returns a flat result", "by_mode" not in
       NS["test_h1_signal_calibration"](sig[sig.thinking_mode == "off"], cfg))
 check("H1 input not mutated / rows preserved", len(sig) == n_before)
+check("H1 no strict-parse sub-result without bare rows",
+      all("h1_strict_parse_only" not in r["complete_case"] for r in h1["by_mode"].values()))
+sig_pm = sig.copy()
+sig_pm["parse_mode"] = np.where(np.arange(len(sig_pm)) % 5 == 0, "bare", "strict")
+h1pm = NS["test_h1_signal_calibration"](sig_pm, cfg)
+check("H1 h1_strict_parse_only drops bare ground-truth rows",
+      all(r["complete_case"]["h1_strict_parse_only"]["n"] == int(((sig_pm.thinking_mode == m_) & (sig_pm.split == "test")
+                                                                   & (sig_pm.parse_mode != "bare")).sum())
+          for m_, r in h1pm["by_mode"].items()))
 
 # ============ H2 ===========================================================
 cells_off = sorted({NS["cell_id"](m, t) for m in MODELS for t in TIERS})

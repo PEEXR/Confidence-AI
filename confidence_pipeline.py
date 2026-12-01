@@ -583,6 +583,11 @@ class Config:
     GATE5_PARITY_MAE_MAX: "float | None" = None      # [5A] vLLM/HF mean-logprob MAE
     GATE5_PARITY_SPEARMAN_MIN: "float | None" = None  # [5A] vLLM/HF mean-logprob Spearman
 
+    # Bare-answer parse fallback (PLAN_v4 §3.4). Answer-only variants (FORCED, SAMPLE/EXTRACT)
+    # only; off = the strict KEY: VALUE parser exactly.
+    BARE_ANSWER_FALLBACK: bool = True
+    BARE_ANSWER_MAX_CHARS: int = 80
+
     # ------------------------------------------------------- grading -----
     NUMERIC_TOLERANCE: float = 1e-6
     USE_NLI_FALLBACK: bool = True
@@ -1888,12 +1893,45 @@ def split_thinking(text: str, model_spec: dict, thinking_mode: str) -> dict:
     return res
 
 
-def parse_response(variant: str, text: str, fewshot: bool = False) -> dict:
+_KEYLIKE_RE = re.compile(r"^[\s\*\-#>]*[A-Z]{3,}\s*[:：]", re.MULTILINE)
+_KEYLIKE_KNOWN_RE = re.compile(r"^[\s\*\-#>]*(?:ANSWER|CONFIDENCE|DECISION|REASONING)\s*[:：]",
+                               re.IGNORECASE | re.MULTILINE)
+
+
+def bare_answer(text: str, max_chars: int) -> "str | None":
+    """PLAN_v4 §3.4 fallback: the whole visible text as the answer when it is a single short
+    line with no KEY:-style token. None otherwise."""
+    t = (text or "").strip()
+    if t.endswith("."):
+        t = t[:-1].rstrip()
+    if not t or "\n" in t or len(t) > int(max_chars) or _KEYLIKE_RE.search(t) \
+            or _KEYLIKE_KNOWN_RE.search(t):
+        return None
+    return clean_answer(t)
+
+
+def parse_response(variant: str, text: str, fewshot: bool = False, cfg: "Config | None" = None) -> dict:
     """Never raises. `parse_ok` is False when the required fields are absent.
 
     `text` must be the VISIBLE text (after the reasoning close token, from
     `split_thinking`): KEY: VALUE lines inside a thought trace are never read.
+
+    `parse_mode` is "strict" (required fields found), "bare" (answer-only variants FORCED /
+    SAMPLE / EXTRACT only: no ANSWER field but the visible text is one short key-free line,
+    taken as the answer; `parse_ok` True) or "failed". Formats A/B/C never fall back.
     """
+    cfg = cfg if cfg is not None else CFG
+    out = _parse_strict(variant, text, fewshot)
+    out["parse_mode"] = "strict" if out["parse_ok"] else "failed"
+    if (not out["parse_ok"] and variant not in ("A", "B", "C") and cfg.BARE_ANSWER_FALLBACK
+            and out.get("answer") is None):
+        ba = bare_answer(text, cfg.BARE_ANSWER_MAX_CHARS)
+        if ba is not None:
+            out.update(answer=ba, parse_ok=True, parse_mode="bare")
+    return out
+
+
+def _parse_strict(variant: str, text: str, fewshot: bool = False) -> dict:
     out: dict[str, Any] = {"raw_len": len(text or ""), "parse_ok": False}
     ans = clean_answer(grab(text, "ANSWER", fewshot))
     out["reasoning"] = grab(text, "REASONING", fewshot)
@@ -2293,6 +2331,12 @@ def build_vllm_engine(spec: dict, cfg: Config):
         raise RuntimeError(
             "a vLLM engine already exists in this process; successive engines in one process are "
             "unreliable. Run one model per process (Config.PHASE='all' + run_isolated does this).")
+    # Pin the sampler to vLLM's torch implementation. FlashInfer's top-p/top-k sampler
+    # JIT-compiles at engine start and needs nvcc, which the Molab runtime lacks (engine
+    # init failed there once flashinfer-cubin was installed); pinning it also keeps the
+    # sampling implementation identical across environments. FlashInfer's precompiled
+    # attention / GDN kernels are still used when present. Set before importing vllm.
+    os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
     from vllm import LLM
     kwargs = dict(
         model=spec["hf_id"], dtype="bfloat16", seed=cfg.SEED, logprobs_mode="raw_logprobs",
@@ -3348,7 +3392,7 @@ def run_generation(lm: LoadedModel, items: list[dict], variant: str, tier: str, 
                 # base models have no chat template and run few-shot, so their
                 # output must be cut at the first self-generated question.
                 # Parsing reads ONLY the visible text (after the close token).
-                parsed = [parse_response(variant, sp["visible_text"], fewshot=not lm.spec["chat"])
+                parsed = [parse_response(variant, sp["visible_text"], fewshot=not lm.spec["chat"], cfg=cfg)
                           for sp in splits]
                 # vLLM path: exact count from ids (vllm_generate). HF path: Phase 2's
                 # re-tokenisation of the trace.
@@ -3838,6 +3882,7 @@ def stage_grade(bank: dict, cfg: Config, nli: "NLIGrader | None") -> pd.DataFram
                                 "answer": p.get("answer"), "gold": q["answers"][0],
                                 "confidence": p.get("confidence"), "bucket": p.get("bucket"),
                                 "decision": p.get("decision"), "parse_ok": p.get("parse_ok"),
+                                "parse_mode": p.get("parse_mode"),
                                 **g,
                             })
     ck.flush()
@@ -5239,8 +5284,9 @@ def assemble_signals(bank: dict, graded: pd.DataFrame, entropy: pd.DataFrame,
     spread = (max(acc_by_variant.values()) - min(acc_by_variant.values())) if acc_by_variant else float("nan")
     gt_source = f"canonical_verbal({canonical})"
     if gt_variant != "canonical_verbal":
+        _pm = ["parse_mode"] if "parse_mode" in graded.columns else []
         gt_all = graded[(graded.variant == gt_variant) & (graded.sample_idx == 0)][
-            KEYS + ["correct"]]
+            KEYS + ["correct"] + _pm]
         # De-duplicating silently would turn a data-integrity conflict — the
         # same question graded two different ways — into an unrecorded coin
         # flip. Conflicts are counted and named before anything is dropped.
@@ -5279,6 +5325,8 @@ def assemble_signals(bank: dict, graded: pd.DataFrame, entropy: pd.DataFrame,
         else:
             LOG.log("ground_truth_variant_missing", requested=gt_variant,
                     note="falling back to the canonical verbal pass's correctness")
+    if "parse_mode" not in base.columns:        # ground-truth row's parse mode (strict/bare/failed); NaN = not from gt
+        base["parse_mode"] = np.nan
     if len(entropy):
         base = base.merge(entropy[KEYS + ["confidence_behavioral", "n_clusters", "n_valid"]],
                           on=KEYS, how="left", validate="m:1")
@@ -5578,6 +5626,10 @@ def test_h1_signal_calibration(signals: pd.DataFrame, cfg: Config,
             f"carry all three signals. Use the complete-case subset for any cross-signal claim.")
 
     out["complete_case"] = _h1_complete_case(test, cfg)
+    if "parse_mode" in test.columns and (test["parse_mode"] == "bare").any():
+        # PLAN_v4 §3.4 sensitivity (reported, not the verdict): ground-truth rows from the bare-answer fallback dropped.
+        out["complete_case"]["h1_strict_parse_only"] = _h1_complete_case(
+            test[test["parse_mode"] != "bare"], cfg)
 
     for sig in SIGNALS:
         d = test[[f"{sig}_cal", "correct"]].dropna()
@@ -7211,6 +7263,10 @@ def test_h5(signals: pd.DataFrame, sweep: pd.DataFrame, cfg: Config, gate3: "dic
     sg_on = signals[signals["thinking_mode"] == "on"]
     keyed = lambda df: set(zip(df["model"], df["tier"], df["qid"]))                     # noqa: E731
     sens_defs: dict[str, dict] = {}
+    if "parse_mode" in signals.columns and (signals["parse_mode"] == "bare").any():
+        # PLAN_v4 §3.4: drop items whose ground-truth row was parsed by the bare-answer fallback
+        # (in either mode: the pair is dropped whole).
+        sens_defs["strict_parse_only"] = {"drop": keyed(signals[signals["parse_mode"] == "bare"]), "tiers": None}
     if "forced_close" in signals.columns:
         sens_defs["forced_close_false_only"] = {"drop": keyed(sg_on[sg_on["forced_close"] == 1]), "tiers": None}
     if "unexpected_thought_block" in signals.columns:
@@ -7282,7 +7338,7 @@ def pilot_summary(signals: pd.DataFrame, sweep: pd.DataFrame, cfg: Config, *,
     The logprob-parity columns are NaN placeholders: vLLM / HF parity is measured on GPU in
     Phase 5A and written into these columns then."""
     cols = ["model", "tier", "thinking_mode", "n", "accuracy", "in_band", "forced_close_rate",
-            "answer_truncated_rate", "loop_rate", "unexpected_thought_block_rate", "pct_unanimous",
+            "answer_truncated_rate", "bare_rate", "loop_rate", "unexpected_thought_block_rate", "pct_unanimous",
             "n_class_balance_skips", "p0_auroc_pre_think", "p0_auroc_post_think",
             "pt_distinct_format_b", "mean_thinking_tokens",
             "logprob_parity_mae", "logprob_parity_spearman"]        # parity: filled in Phase 5A (GPU)
@@ -7311,6 +7367,8 @@ def pilot_summary(signals: pd.DataFrame, sweep: pd.DataFrame, cfg: Config, *,
             model=m, tier=t, thinking_mode=mode, n=int(len(g)), accuracy=_mean(g, "correct"),
             in_band=(g["in_band"].iloc[0] if "in_band" in g.columns else np.nan),
             forced_close_rate=_mean(g, "forced_close"), answer_truncated_rate=_mean(g, "answer_truncated"),
+            bare_rate=(float((g["parse_mode"] == "bare").mean())
+                       if "parse_mode" in g.columns and g["parse_mode"].notna().any() else float("nan")),
             loop_rate=float(loop_rates.get((m, t, mode), float("nan"))),
             unexpected_thought_block_rate=_mean(g, "unexpected_thought_block"),
             pct_unanimous=float(pct_unan.get(f"{m}|{t}|{mode}", float("nan"))),

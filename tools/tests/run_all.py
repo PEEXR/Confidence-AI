@@ -24,6 +24,7 @@ TESTS = [
     ("test_analysis_modes.py", "reasoning extension Phase 4a - analysis keyed on (model, tier, thinking_mode), H1 complete-case, H3 pairs, contamination flag, regression covariates"),
     ("test_h5.py", "reasoning extension Phase 4b - H5 thinking effect (paired cluster bootstrap, Holm, sensitivities), H4 on post_think, fig7/fig8, t15-t17, Gate 5 block, repetition-loop heuristic"),
     ("test_integration_fixes.py", "first end-to-end CPU run - EXTRA_MODEL_SPECS handshake to child processes, SMOKE entropy minimum"),
+    ("test_parse_fallback.py", "PLAN_v4 3.4 bare-answer parse fallback - answer-only variants, parse_mode in graded rows, t17 bare_rate"),
     ("test_5a_tools.py", "reasoning extension Phase 5A - GPU tooling CPU logic: bench projection arithmetic, parity metrics + boundaries, CLI/worker commands"),
 ]
 fails = []

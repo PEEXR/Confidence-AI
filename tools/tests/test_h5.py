@@ -205,6 +205,13 @@ def rows_of(res, scope, fam, sub):
 
 HLR = {"available": True, "method": "bayes_mixed_glm", "params": {"thinking_mode": 0.4}, "sd": {"thinking_mode": 0.1}}
 res = NS["test_h5"](signals, sweep, cfg, gate3=gate3, verbal_long=vlong, scores=scores, skipped=[], hlr=HLR)
+check("H5 no strict_parse_only sensitivity without bare rows", "strict_parse_only" not in res["sensitivity"])
+_sig_pm = signals.copy()
+_sig_pm["parse_mode"] = np.where(np.arange(len(_sig_pm)) % 7 == 0, "bare", "strict")
+_res_pm = NS["test_h5"](_sig_pm, sweep, cfg_s, gate3=gate3, verbal_long=vlong,
+                        scores=scores, skipped=[], hlr=HLR)
+check("H5 strict_parse_only sensitivity reported", "strict_parse_only" in _res_pm["sensitivity"]
+      and len(_res_pm["sensitivity"]["strict_parse_only"]["rows"]) > 0, list(_res_pm["sensitivity"]))
 check("H5 available", res.get("available"), f"-> {res.get('reason')}")
 check("PT model excluded (no thinking mode)", any(e["model"] == "gemma4-12b-pt" for e in res["excluded_models"])
       and "gemma4-12b-pt" not in res["models"] and all(r["scope"] != "gemma4-12b-pt" for r in res["rows"]),
@@ -332,7 +339,7 @@ check("H4 pre_think keeps the v3 file names", "h4_depth.json" in {p.name for p i
 # ============ t17 / Gate 5 ==================================================================
 pilot = NS["pilot_summary"](signals, sweep, cfg, skipped=skip_rec, pct_unan={"qwen3.5-27b|C2|on": 0.6},
                             verbal_long=vlong, loop_rates={("qwen3.5-27b", "C2", "on"): 0.05})
-EXPECT = ["model", "tier", "thinking_mode", "n", "accuracy", "in_band", "forced_close_rate", "answer_truncated_rate",
+EXPECT = ["model", "tier", "thinking_mode", "n", "accuracy", "in_band", "forced_close_rate", "answer_truncated_rate", "bare_rate",
           "loop_rate", "unexpected_thought_block_rate", "pct_unanimous", "n_class_balance_skips", "p0_auroc_pre_think",
           "p0_auroc_post_think", "pt_distinct_format_b", "mean_thinking_tokens", "logprob_parity_mae", "logprob_parity_spearman"]
 check("t17 has the expected columns", list(pilot.columns) == EXPECT, f"-> {list(pilot.columns)}")

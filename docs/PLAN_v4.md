@@ -187,6 +187,29 @@ from pipeline-inserted ones.
 - Verbal confidence is elicited after the thought block, in the same order
   as v3: A/B `ANSWER → CONFIDENCE`, C `DECISION → ANSWER`. Parsing reads
   only the visible text after the close token.
+- **Bare-answer parse fallback (pre-registered after the first GPU smoke
+  run).** The strict `KEY: VALUE` parser graded a bare answer as a parse
+  failure, hence wrong. In the smoke run Qwen3.5-0.8B (T=0.8, thinking off)
+  answered R1 questions with the bare answer (for example `Princess
+  Prachaipong`, no `ANSWER:` prefix) and scored 1.7% R1 accuracy, while
+  Gemma 12B parsed about 100% strict. Rule: when the `ANSWER` field is
+  absent and the visible text (after the thought block), stripped of
+  whitespace and a trailing period, is a single line of at most
+  `BARE_ANSWER_MAX_CHARS` (default 80) characters with no `KEY:`-style token
+  (`ANSWER`, `CONFIDENCE`, `DECISION`, `REASONING` in any case, or any
+  uppercase token of 3+ letters followed by a colon; no fuzzy matching of
+  misspelled keys), the whole line is taken as the answer and the row gets
+  `parse_mode="bare"` (`parse_ok` True). Strict successes get `"strict"`,
+  failures `"failed"`. The fallback applies only to the answer-only variants
+  (FORCED, SAMPLE and the sample[0]-derived EXTRACT row). Formats A, B and C
+  are unaffected: a bare line there remains a parse failure, since the
+  confidence or decision cannot be inferred. `BARE_ANSWER_FALLBACK=False`
+  restores the strict parser exactly. `parse_mode` is carried into graded
+  rows and the assembled signals (ground-truth row's mode); `t17_pilot_summary`
+  reports `bare_rate` per (model, tier, thinking_mode). Two strict-only
+  sensitivity analyses are reported and do not enter any verdict: H5
+  `strict_parse_only` (items whose ground-truth row is `bare` dropped) and
+  H1 `complete_case.h1_strict_parse_only`.
 - Empty thought blocks in thinking-off mode are **kept**. Qwen's template
   inserts `<think>\n\n</think>`; Gemma 4 12B/31B generate an empty thought
   block themselves. Stripping either puts the model out of distribution.
