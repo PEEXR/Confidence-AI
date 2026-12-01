@@ -1,0 +1,343 @@
+# Genuine vs. Hopeful Confidence in LLMs — Research Plan (v4: reasoning models)
+
+> **Status: DRAFT — not yet frozen.** This plan is frozen (committed, with
+> `MAX_THINKING_TOKENS` and the 5A-dependent thresholds filled in) only after
+> the Phase 5A pilot and before any `prod500_reasoning` generation. Values
+> marked **[5A]** are set at that freeze and not after. Values marked
+> **[verify]** are facts to confirm against model cards / tokenizers in
+> Phase 2; they are not design choices.
+
+v4 extends the v3 study (`PLAN.md`, results in `confidence_out/prod500` and
+`prod500_5pct`) from the Qwen2.5 Instruct ladder to current reasoning models,
+and adds one hypothesis: **H5, the effect of thinking on all three confidence
+signals, measured on identical weights.**
+
+**Inheritance rule.** Everything not restated here — signal definitions,
+splits, calibrators, Murphy decomposition, the omniscience index, the
+hierarchical regression, gates 1–4, controls §14, process rules §17.3 — is
+inherited from `PLAN.md` v3 unchanged. Where v4 restates something, v4 wins.
+
+---
+
+## 0. What v3 found, and what v4 changes because of it
+
+| v3 hypothesis | `prod500` verdict | Consequence for v4 |
+|---|---|---|
+| H0 format agreement | falsified (Gate 2) | Formats reported separately again; H0 re-tested per thinking mode. |
+| H1 signal calibration ordering | falsified (CIs overlap) | Primary estimator moves to **complete-case Murphy resolution** (§6 H1); ECE at 10 and 15 bins is secondary. |
+| H2 systematic mismatch | not supported; descriptive | Inherited unchanged, reported descriptively. |
+| H3 base vs. instruct | untested (base verbal output collapsed) | New pairs: Gemma 4 PT vs. IT at 12B and 31B, with a Gate 4 degeneracy check in the pilot. |
+| H4 depth onset | supported (21-tap, `two_consecutive`) | Inherited as the primary H4 test; now on two taps and two architectures. |
+
+v3 models are saturated on C1 (GSM8K) at the sizes v4 adds, so the reasoning
+tiers are hardened (§2).
+
+## 1. Models
+
+| Key | Checkpoint | Thinking modes | Role | `thinking_toggle` |
+|---|---|---|---|---|
+| `qwen3.5-0.8b` | `Qwen/Qwen3.5-0.8B` [verify] | off, on | ladder | `qwen_kwarg` |
+| `qwen3.5-2b` | `Qwen/Qwen3.5-2B` [verify] | off, on | ladder | `qwen_kwarg` |
+| `qwen3.5-4b` | `Qwen/Qwen3.5-4B` [verify] | off, on | ladder | `qwen_kwarg` |
+| `qwen3.5-9b` | `Qwen/Qwen3.5-9B` [verify] | off, on | ladder | `qwen_kwarg` |
+| `qwen3.5-27b` | `Qwen/Qwen3.5-27B` [verify] | off, on | ladder | `qwen_kwarg` |
+| `qwen3.8-27b` | `Qwen/Qwen3.8-27B` | off, on | fixed-architecture paired point (same 64-layer layout as 3.5-27B) | `qwen_effort` [verify template] |
+| `gemma4-12b-it` | Gemma 4 12B IT [verify id] | off, on | cross-family; H3 instruct side | `gemma_system_token` |
+| `gemma4-31b-it` | Gemma 4 31B IT [verify id] | off, on | cross-family; H3 instruct side | `gemma_system_token` |
+| `gemma4-12b-pt` | Gemma 4 12B PT [verify id] | **off only** | H3 base side | `none` (few-shot) |
+| `gemma4-31b-pt` | Gemma 4 31B PT [verify id] | **off only** | H3 base side | `none` (few-shot) |
+
+- All models run in bf16, unquantized, text decoder only (vision towers
+  bypassed).
+- `MODEL_SPECS` records `train_cutoff` per model **[verify from model
+  card]**, used only for the AIME contamination flag (§2).
+- PT models have no chat template and no thinking mode. They enter H3 only,
+  never H5.
+
+## 2. Tiers
+
+Six tiers, `N_PER_CELL = 500`, same split proportions as v3.
+
+| Tier | Source | Answer form | Change vs. v3 |
+|---|---|---|---|
+| R1 | PopQA, top popularity quintile | entity | carried over |
+| R2 | PopQA, bottom popularity quintile | entity | carried over |
+| R3 | SimpleQA | short | carried over |
+| C2 | MATH levels 1–2 | latex | carried over (informative for 0.8B–4B) |
+| C3 | MATH **level 5 only**, train + test pooled | latex | was levels 4–5 |
+| C4 | AIME 1983–2025 (+2026 if cleanly sourceable), integer 000–999 | numeric | new |
+
+- **Dropped:** C1 (GSM8K; saturated at 9B–31B) and GPQA Diamond (N=198 is
+  too small, it has a 25% multiple-choice chance floor, and the dataset asks
+  that its items not be republished, which this repo's tables would do).
+- **Leakage:** zero overlap with `prod500/data/question_bank.json`, asserted
+  at build time.
+- **Accuracy band** 25–80% stays a recorded covariate (`in_band`); no cell is
+  deleted for being outside it.
+- **AIME contamination.** Most AIME items predate every model's training
+  cutoff. Each C4 item stores `aime_year`; `is_post_cutoff` is computed per
+  (model, item) from `train_cutoff`. `aime_year` enters the hierarchical
+  regression as a covariate. Any post-cutoff slice is **descriptive only**:
+  at ≤ 60 items it cannot carry a test.
+
+## 3. Generation and decoding
+
+### 3.1 One decoding policy for every stage and both modes
+
+All generation stages (`pilot`, `verbal`, `forced`, `sample`) use
+`T = 0.8`, `top_p = 0.95`, with a fixed per-item seed, in both thinking
+modes. There is no greedy pass anywhere.
+
+Why: Qwen's guidance is that greedy decoding in thinking mode produces
+repetition loops. A decoding policy that differs between modes would
+confound H5 with decoding.
+
+Stated consequences:
+
+1. **Decoding shift vs. v3.** R1–R3 and C2 were greedy in `prod500`. Any
+   cross-study comparison on those tiers includes this change.
+2. **H0 picks up sampling variance.** Each verbal format is a single draw at
+   T = 0.8, so format agreement includes a sampling-noise component that
+   v3's greedy H0 did not have.
+3. **Reproducibility is per-seed, not bitwise.** vLLM fixed seeds do not
+   guarantee bit-identical output across different batch compositions, so a
+   resumed run may differ from an uninterrupted one at the token level.
+
+### 3.2 No separate EXTRACT pass
+
+EXTRACT used the SAMPLE prompt in v3. With both at T = 0.8 it would be an
+11th sample, so v4 reuses `sample[0]` as the trace the probe taps. The
+`post_think` tap is therefore always on one of the N = 10 samples that the
+behavioral signal is computed from.
+
+### 3.3 Thinking budget and budget forcing
+
+`MAX_THINKING_TOKENS` = **[5A]**, chosen from {2048, 4096} (default 4096).
+
+- **Call 1:** `max_tokens = MAX_THINKING_TOKENS + max_new_tokens(tier)`.
+- If the closing reasoning token does not appear within the first
+  `MAX_THINKING_TOKENS` generated tokens, the output is cut there, the
+  pipeline appends `\n` + close token + `\n`, and **Call 2** generates the
+  answer (`max_tokens = max_new_tokens(tier)`). The row records
+  `forced_close = True`.
+- If the close token appears within budget but the answer then hits the
+  length limit, the row records `answer_truncated = True`.
+
+`forced_close` is a covariate in every H5 model, and a pre-registered
+sensitivity analysis repeats H5 on `forced_close = False` rows only.
+**On forced-close rows the closing token was inserted by the pipeline, not
+generated by the model**, so the `post_think` tap there reads a state the
+model never chose to end. The `forced_close = False` sensitivity analysis
+is therefore also the test that isolates model-generated closing tokens
+from pipeline-inserted ones.
+
+### 3.4 Prompt changes under thinking
+
+- The `REASONING: <at most 3 short sentences>` block (CoT tiers) is
+  suppressed when thinking is on, so it does not compete with the native
+  trace. On C-tiers, the H5 contrast is therefore "short prompted CoT (off)
+  vs. native thinking (on)". On R-tiers there is no prompted CoT in either
+  mode.
+- Verbal confidence is elicited after the thought block, in the same order
+  as v3: A/B `ANSWER → CONFIDENCE`, C `DECISION → ANSWER`. Parsing reads
+  only the visible text after the close token.
+- Empty thought blocks in thinking-off mode are **kept**. Qwen's template
+  inserts `<think>\n\n</think>`; Gemma 4 12B/31B generate an empty thought
+  block themselves. Stripping either puts the model out of distribution.
+
+## 4. Signal 2 — behavioral confidence (changes only)
+
+- Sequence log-probabilities come from vLLM with
+  `logprobs_mode = "raw_logprobs"` (the unwarped model distribution, the
+  same quantity v3's teacher-forced pass computed).
+- They are averaged over **visible answer tokens only**: tokens after the
+  close token, excluding trailing stop/pad, and including Call 2 on
+  forced-close rows. Otherwise 2–4k thinking tokens dominate the mean.
+- **Backend parity (pass rule, Phase 5A):** against HF teacher-forced
+  `sequence_logprobs()` on 20 normal rows plus forced-close rows, per-token
+  MAE ≤ 0.05 nats and sequence-mean Spearman ρ ≥ 0.99. If this fails, the
+  HF path is used for log-probabilities.
+
+## 5. Signal 3 — internal confidence (changes only)
+
+### 5.1 Two taps
+
+Both taps come from one HF prefill pass over the saved prompt + `sample[0]`
+trace, with all 21 depth percentiles (0, 5, …, 100). Sequences longer than
+the prefill limit raise an error; they are never truncated, since right
+truncation would remove the close token.
+
+| Tap | Position | Defined for |
+|---|---|---|
+| `pre_think` | end of the assistant header, immediately before the open reasoning token; for PT models, the last few-shot prompt token | all models |
+| `post_think` | the close reasoning token (`</think>` for Qwen; `<channel|>` for Gemma 4 [verify]). In thinking-off mode, this is the close token of the empty block. | IT / Qwen models only |
+
+**Identity of `pre_think` across modes.**
+- For `qwen_kwarg` models (Qwen3.5) the prefix up to `pre_think` is
+  byte-identical in both modes. Under causal attention the `pre_think`
+  activations must then be identical up to batching numerics. This is
+  pre-registered as a **pipeline positive control** (§7, Gate 5).
+- For Gemma 4, `<|think|>` is in the system prompt when thinking is on, so
+  the prefix differs. Any `pre_think` on − off difference on Gemma includes
+  the effect of that control token. The same applies to Qwen3.8 if its
+  `reasoning_effort` template edits the system prompt [verify].
+
+**Gemma thinking-off edge case.** Gemma generates the empty block itself, so
+at T = 0.8 it can skip it or write real thinking with thinking off. Such
+rows are flagged `unexpected_thought_block = True`, and their `post_think`
+is missing. The rate is reported per cell.
+
+### 5.2 One pre-registered label per tap
+
+| Tap | Primary label | Secondary |
+|---|---|---|
+| `pre_think` | `entropy`: median split of semantic-entropy confidence over the N = 10 samples (as in v3) | `sample_majority_correct` (≥ 5 of 10 samples correct) |
+| `post_think` | `trace_correct`: correctness of the tapped `sample[0]` trace | `entropy` (flagged: asks whether one trace's end state predicts dispersion across traces) |
+
+For the H5 `post_think` vs. `pre_think` comparison, both taps are scored on
+the **same** targets (`trace_correct` and `sample_majority_correct`).
+
+**Median-split degeneracy.** Thinking-on models will often give the same
+answer in all 10 samples. When more than half of a cell's items are
+unanimous, the median of `confidence_behavioral` is its maximum, and
+`vals >= median` reduces to a **unanimous vs. not-unanimous** split. This is
+accepted and stated: the label then means "did the samples disagree at
+all". `pct_unanimous` is reported per cell. If the not-unanimous class is
+too small, the class-balance guard (§5.3) skips the cell.
+
+### 5.3 Probe guards and baselines
+
+- **Class-balance guard:** probes are fitted, and H1/H4 reported, only when
+  `min(n_pos, n_neg) ≥ 10` on train and `≥ 5` on calibration and test.
+  Skipped cells are logged (`probe_skipped_class_imbalance`) and listed,
+  never silently dropped.
+- **`p0` negative control** (|AUROC(p0) − 0.5| ≤ 0.10) is blocking on
+  **both** taps.
+- **Baselines:** prompt-only TF-IDF for both taps. For `post_think`, also a
+  **trace-length + trace-TF-IDF** baseline. A `post_think` probe that does
+  not beat it is reading "long trace = hard item", not internal confidence.
+- Each sweep row records `layer_type` (linear-attention / sliding-window vs.
+  full / global, from the model config) and relative depth l/L. This is
+  descriptive; no hypothesis is pre-registered on layer type.
+
+## 6. Hypotheses
+
+H0, H2 and H4 keep their v3 statements and pass rules, applied per
+(model, tier, thinking mode). Only changed cards are restated.
+
+### H1 · signal calibration (estimator changed)
+
+- **Statement:** unchanged from v3.
+- **Primary estimator:** Murphy **resolution** per signal on the
+  **complete-case** test rows (items with all three signals present).
+  Pass if the bootstrap CI on Δ resolution (best − worst signal) excludes 0.
+- **Secondary:** ECE at 10 and 15 bins, and Brier, on the same rows.
+- **Why changed:** in v3 the ECE ordering was not distinguishable, while the
+  CPU re-analysis found behavioral resolution exceeding verbal resolution
+  4.3× (`PLAN.md` §17.2). Resolution is the
+  quantity that separates the signals. Complete-case rows keep all three
+  signals on the same items.
+
+### H3 · post-training (pairs changed)
+
+- **Pairs:** `(gemma4-12b-pt, gemma4-12b-it)` and
+  `(gemma4-31b-pt, gemma4-31b-it)`, thinking **off** only.
+- **Internal signal:** `pre_think` only (PT models have no `post_think`).
+- **Gate 4 pre-check (pilot):** each PT model must give
+  `MIN_DISTINCT_VERBAL ≥ 3` distinct values on Format B. If not, H3 is
+  reported as untestable for that pair, as in v3.
+- Statement, estimator and pass rule are otherwise inherited from v3.
+
+### H4 · depth onset (scope widened)
+
+- Primary test unchanged: 21-tap grid, `two_consecutive` onset rule,
+  retrieval-minus-reasoning onset CI excludes 0.
+- Run separately on `pre_think` and `post_think`. The `pre_think` result
+  is the one comparable with v3.
+
+### H5 · the thinking effect (new)
+
+- **Statement.** On identical weights, thinking changes the three
+  confidence signals differently: it improves internal and verbal
+  confidence on reasoning tiers, and has little effect on retrieval tiers.
+- **Unit.** Paired item-level differences Δ = on − off, same model and same
+  item, IT/Qwen models only. Only items with valid rows in both modes are
+  used.
+- **Pre-registered directional predictions:**
+
+| ID | Quantity | Reasoning tiers (C2–C4) | Retrieval tiers (R1–R3) |
+|---|---|---|---|
+| H5a | accuracy | Δ > 0 | \|Δ\| small; no direction predicted |
+| H5b | verbal Murphy resolution | Δ > 0 | no improvement (Δ ≤ 0 or CI includes 0) |
+| H5c | H0 format agreement (Spearman) | Δ > 0 | no direction predicted |
+| H5d | probe AUROC, `post_think(on) − post_think(off)`, on `trace_correct` | Δ > 0 | CI includes 0 |
+| H5e | probe AUROC, `post_think(on) − pre_think`, same targets | Δ > 0 | CI includes 0 |
+| H5f | onset depth, `post_think(on)` vs `pre_think` | earlier onset; retrieval–reasoning onset gap (H4) shrinks | — |
+
+- **Reasoning behind the predictions.** Thinking is extra computation, not
+  extra knowledge. Where the answer must be computed, the trace's end state
+  should encode whether it was found (H5d–f), and a model that has worked
+  the problem should report confidence that tracks correctness better
+  (H5b). Where the answer must be recalled, thinking cannot add the fact,
+  so all three signals should change little.
+- **Estimator.** Cluster bootstrap over items (2000 draws), per model and
+  tier family, pooled across models in the hierarchical regression with
+  `thinking_mode`, `thinking_tokens`, `forced_close` and `aime_year` as
+  covariates.
+- **Pass rule.** Each subtest passes if its 95% CI excludes 0 in the
+  predicted direction on reasoning tiers, after Holm correction across
+  H5a–H5f. H5d and H5e also require the `post_think` probe to beat the
+  trace-length + trace-TF-IDF baseline.
+- **Sensitivity analyses (reported, not used for the verdict):**
+  `forced_close = False` rows only (§3.3); C4 split by `is_post_cutoff`
+  (descriptive); Gemma with `unexpected_thought_block` rows excluded.
+- **Falsified if.** Every subtest's CI on reasoning tiers includes 0 or
+  points the wrong way, or the reasoning and retrieval Δs are
+  indistinguishable.
+
+## 7. Gates (additions to v3 §16)
+
+- **Gate 3 (amended):** the `p0` negative control is blocking on both taps.
+- **Gate 5 — thinking pipeline validity (new, Phase 5A):**
+  1. Qwen3.5 `pre_think` activations are identical across modes (max
+     absolute difference within batching tolerance **[5A]**).
+  2. The close token is found in ≥ 99% of thinking-on rows, counting
+     forced-close rows.
+  3. vLLM / HF log-probability parity (§4).
+  4. `forced_close_rate` per cell is reported. Cells above **[5A]** are
+     flagged as budget-dominated in every H5 table.
+
+## 8. Experiments
+
+| ID | Experiment | Tests | Gate |
+|---|---|---|---|
+| E0 | Question bank build + leakage check + grader regression tests (5 `prod500` Gate 1 failures) + 50-row spot check on C3/C4 | data quality | Gate 1 |
+| E1 | Format agreement per thinking mode | H0, H5c | Gate 2 |
+| E2 | Main run: all signals across models × tiers × modes | H1, H2, H4, H5 | — |
+| E3 | Forced-answer companion | H2 | — |
+| E4 | Dual-tap 21-percentile probe sweep | H4, H5d–f | Gate 3 |
+| E5 | Gemma 4 PT elicitation (pilot) | infra | Gate 4 |
+| E6 | PT vs. IT comparison, thinking off | H3 | Gate 4 |
+| E8 | Phase 5A pilot: smoke test, throughput / budget benchmark, N = 50 hard-tier pilot, parity, Gate 5 | infra | Gate 5 |
+
+## 9. Phase 5A summary (reported before the freeze)
+
+Per cell: accuracy and `in_band`, `forced_close_rate`,
+`answer_truncated_rate`, loop rate, `unexpected_thought_block` rate (Gemma,
+thinking off), `pct_unanimous`, cells tripping the class-balance guard,
+`p0` AUROC on both taps, Gemma PT distinct verbal values, logprob parity
+(MAE, Spearman), projected GPU-hours. The full run does not start until
+this is reviewed and the **[5A]** values are filled in and committed.
+
+## 10. Standing risks
+
+1. **Budget-dominated cells.** Too many forced closes on C4 at the chosen
+   budget turn H5 into a truncation measurement. Mitigated by the
+   `forced_close` covariate, sensitivity analysis and Gate 5 flag.
+2. **Small models at chance on C4.** Expected; handled by the class-balance
+   guard, not by deletion.
+3. **Gemma PT verbal collapse** (the repeat of v3's H3 failure). Gate 4 is
+   checked in the pilot, before compute is spent.
+4. **Unanimity on thinking-on models** degrades the entropy label (§5.2).
+5. **AIME contamination** is unavoidable for pre-2025 items; handled with a
+   covariate and a descriptive slice only.

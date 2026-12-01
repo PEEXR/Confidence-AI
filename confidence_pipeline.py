@@ -302,7 +302,11 @@ class Config:
     # ---------------------------------------------------------- identity --
     RUN_NAME: str = "prod500"
     SEED: int = 20260813
-    NOTES: str = "pre-registered run per PLAN.md v3"
+    # Copy data/ + raw/ from another run under OUTPUT_ROOT before starting
+    # (e.g. "prod500" to re-tap an existing run on a finer PERCENTILES grid).
+    # Empty = start clean. Never inferred: a new run must not silently
+    # inherit another run's question bank or generations.
+    SEED_FROM_RUN: str = ""
 
     # ---------------------------------------------------------- platform --
     PLATFORM: str = "auto"              # auto | molab | kaggle | colab | local
@@ -359,10 +363,9 @@ class Config:
     ENTROPY_MIN_VALID: int = 8          # < this many parsed samples -> NaN
     ENTROPY_LP_WEIGHTED: bool = True    # Rao-Blackwellise cluster mass by sequence log-probs
     N_FEWSHOT_BASE: int = 4             # few-shot exemplars for the base model
-    STOP_ON_DOUBLE_NEWLINE: bool = False
 
     # ------------------------------------------- model execution policy ---
-    MODEL_EXEC: str = "sequential"      # sequential | resident | concurrent
+    MODEL_EXEC: str = "sequential"      # sequential | concurrent
     MAX_CONCURRENT_MODELS: int = 2      # only used when MODEL_EXEC == "concurrent"
     CONCURRENT_MAX_PARAMS_B: float = 4.0  # models bigger than this never run concurrently
     # Replicas of the SAME weights, each taking a disjoint slice of the tier
@@ -426,8 +429,6 @@ class Config:
     # ---------------------------------------------------------- gates ----
     GATE1_AGREEMENT: float = 0.95       # grading sanity (PLAN §16)
     GATE2_SPEARMAN: float = 0.60        # format agreement / H0
-    GATE4_REQUIRE_BASE_ELICITATION: bool = True
-    BASE_ELICITATION_MIN_PARSE_RATE: float = 0.50   # E5 usability bar
 
     # ------------------------------------------------------ statistics ---
     N_BOOTSTRAP: int = 2000
@@ -459,7 +460,6 @@ class Config:
     # -------------------------------------------------------- figures ----
     FIG_DPI: int = 300
     FIG_FORMATS: tuple[str, ...] = ("png", "pdf")
-    FIG_STYLE: str = "paper"            # paper | dark
     FIG_WIDTH: float = 7.2              # inches; two-column figure width
     LATEX_TABLES: bool = True
 
@@ -533,6 +533,7 @@ CFG = replace(
 # CFG = replace(
 #     CFG,
 #     RUN_NAME="prod500_5pct",
+#     SEED_FROM_RUN="prod500",
 #     PERCENTILES=tuple(range(0, 101, 5)),
 #     H4_ONSET_RULE="two_consecutive",
 #     STAGES=("extract", "probe", "calibrate", "stats", "figures", "tables", "report"),
@@ -578,23 +579,34 @@ def _resolve_paths(cfg: Config) -> dict:
     return tree
 
 
-def seed_from_base_run(cfg: Config, base_run: str = "prod500") -> None:
+def seed_from_base_run(cfg: Config, base_run: str) -> None:
     """When running a fine-sweep upgrade (e.g. prod500_5pct), seed shared
-    question bank and raw text generations from the base run to save GPU time."""
+    question bank and raw text generations from the base run to save GPU time.
+
+    Only called when CFG.SEED_FROM_RUN is set. It used to run unconditionally
+    at import with base_run="prod500", so every new RUN_NAME silently started
+    from prod500's question bank and generations."""
     d = PLATFORM_PATHS.get(cfg.resolved_platform(), PLATFORM_PATHS["local"])
     base_root = Path(cfg.OUTPUT_ROOT or d["out"]) / base_run
     target_root = Path(cfg.OUTPUT_ROOT or d["out"]) / cfg.RUN_NAME
-    if base_root.exists() and base_root != target_root:
+    if not base_root.exists():
+        raise FileNotFoundError(f"SEED_FROM_RUN={base_run!r}: {base_root} does not exist")
+    if base_root != target_root:
         for sub in ("data", "raw"):
             src = base_root / sub
             dst = target_root / sub
-            if src.exists() and not (dst / "question_bank.json" if sub == "data" else dst).exists():
+            # `_resolve_paths` has already created `dst`, so "raw/ exists" is
+            # always true by now — test for content, not for the directory.
+            already = ((dst / "question_bank.json").exists() if sub == "data"
+                       else dst.exists() and any(dst.iterdir()))
+            if src.exists() and not already:
                 shutil.copytree(src, dst, dirs_exist_ok=True)
                 LOG.log("run_seeded", base=base_run, sub=sub, dst=str(dst))
 
 
 PATHS = _resolve_paths(CFG)
-seed_from_base_run(CFG)
+if CFG.SEED_FROM_RUN:
+    seed_from_base_run(CFG, CFG.SEED_FROM_RUN)
 
 if PATHS["hf_cache"]:
     PATHS["hf_cache"].mkdir(parents=True, exist_ok=True)
@@ -1722,7 +1734,9 @@ def plan_model_batches(models: list[str], cfg: Config) -> list[list[str]]:
     throughput from one big model, raise BATCH_SIZE — amortising one weight
     read over more sequences beats duplicating the weights.
     """
-    if cfg.MODEL_EXEC in ("sequential", "resident"):
+    if cfg.MODEL_EXEC not in ("sequential", "concurrent"):
+        raise ValueError(f"MODEL_EXEC must be 'sequential' or 'concurrent', got {cfg.MODEL_EXEC!r}")
+    if cfg.MODEL_EXEC == "sequential":
         return [[m] for m in models]
     waves, cur = [], []
     for m in models:

@@ -16,6 +16,7 @@ TESTS = [
     ("test_logprobs.py", "AUDIT finding 3 — sequence log-probs, against a real generate()"),
     ("test_entropy.py", "AUDIT finding 3 — math clustering, weighting, entropy normalisation"),
     ("test_analysis.py", "AUDIT findings 2, 4, 6, 7, 8, 9 — verbal axis, H2/H3, gates, grid"),
+    ("test_config.py", "reasoning extension Phase 0 — seeding guard, inert fields, MODEL_EXEC"),
 ]
 fails = []
 

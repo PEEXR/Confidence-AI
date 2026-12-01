@@ -36,7 +36,7 @@ If you touch nothing else, touch these.
 |---|---|---|
 | `RUN_NAME` | `"prod500"` | Output directory name. Reuse it to resume; change it to fork a clean run. |
 | `SEED` | `20260813` | Seeds sampling, splits, bootstrap, probes, label shuffles. |
-| `NOTES` | — | Free text. **Inert** — not read anywhere. |
+| `SEED_FROM_RUN` | `""` | Copy `data/` + `raw/` from another run under `OUTPUT_ROOT` before starting (e.g. `"prod500"` for a re-tap run like `prod500_5pct`). Empty = start clean. Raises if the named run does not exist. |
 
 ## Platform
 
@@ -170,13 +170,12 @@ Because mass is length-normalised, a cluster with fewer samples can carry more
 mass. `modal_share` (sample fraction) and `modal_mass` (probability fraction)
 are therefore reported as separate columns.
 | `N_FEWSHOT_BASE` | `4` | Exemplars for `7b-base`, which has no chat template. |
-| `STOP_ON_DOUBLE_NEWLINE` | `False` | **Inert.** |
 
 ## Execution policy
 
 | Field | Default | Notes |
 |---|---|---|
-| `MODEL_EXEC` | `"sequential"` | `sequential \| resident \| concurrent`. `resident` currently plans identically to `sequential`. |
+| `MODEL_EXEC` | `"sequential"` | `sequential \| concurrent`. Any other value raises. |
 | `MAX_CONCURRENT_MODELS` | `2` | Only used under `concurrent`. |
 | `CONCURRENT_MAX_PARAMS_B` | `4.0` | Models above this **always run alone**. |
 | `MODEL_REPLICAS` | `1` | Replicas of the same weights, each taking a disjoint tier slice. |
@@ -312,8 +311,6 @@ Layer selection happens on the **calibration split only**, never train or test
 |---|---|---|
 | `GATE1_AGREEMENT` | `0.95` | Grading sanity (PLAN §16). |
 | `GATE2_SPEARMAN` | `0.60` | Format agreement / H0. Applied to the bootstrap **lower CI bound**, not the point estimate. |
-| `GATE4_REQUIRE_BASE_ELICITATION` | `True` | **Inert.** |
-| `BASE_ELICITATION_MIN_PARSE_RATE` | `0.50` | **Inert** — inspect `t3_parse_and_accuracy` for the base model manually. |
 
 ## Statistics
 
@@ -350,7 +347,6 @@ Layer selection happens on the **calibration split only**, never train or test
 | `FIG_FORMATS` | `("png", "pdf")` | PDF for LaTeX inclusion. |
 | `FIG_WIDTH` | `7.2` | Inches — two-column figure width. |
 | `LATEX_TABLES` | `True` | Emit `.tex` alongside every CSV. |
-| `FIG_STYLE` | `"paper"` | **Inert** — only the paper style is implemented. |
 
 ---
 
@@ -413,16 +409,11 @@ Those are the two families to prioritise in the manual check sheet.
 
 ## Inert fields
 
-Declared but never read. Setting them does nothing:
-
-`NOTES` · `STOP_ON_DOUBLE_NEWLINE` ·
-`GATE4_REQUIRE_BASE_ELICITATION` · `BASE_ELICITATION_MIN_PARSE_RATE` ·
-`FIG_STYLE`
-
-`PROBE_C_GRID` was on this list; it is now consumed by `select_probe_C`.
-
-They change `CFG.hash()`, so avoid editing them — you'd fork the fingerprint
-without changing the run.
+None. `NOTES`, `STOP_ON_DOUBLE_NEWLINE`, `GATE4_REQUIRE_BASE_ELICITATION`,
+`BASE_ELICITATION_MIN_PARSE_RATE` and `FIG_STYLE` were declared but never read,
+and were removed on `feat/reasoning-extension`. `PROBE_C_GRID` is consumed by
+`select_probe_C`. Removing them changes `CFG.hash()`, so hashes from `prod500*`
+runs do not match configs built from this branch.
 
 ---
 
