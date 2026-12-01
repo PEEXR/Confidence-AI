@@ -706,6 +706,10 @@ lm_q, _ = make_lm("qwen3.5-0.8b", "Qwen3_5ForConditionalGeneration", QWEN, 24810
 idr = NS["check_pre_think_identity"]("qwen3.5-0.8b", "R1")
 check("Gate 5.1: Qwen pre_think on-vs-off max |diff| ~ 0 at every percentile",
       idr is not None and idr["n"] == 5 and set(idr["max_abs_diff"]) == set(PCTS5) and idr["max_abs_diff_overall"] < 1e-5, idr)
+check("Gate 5.1: min cosine reported and ~1 for identical prefixes",
+      idr is not None and set(idr["min_cosine"]) == set(PCTS5) and idr["min_cosine_overall"] > 1 - 1e-9, idr)
+check("Gate 5.1: CoT tiers excluded (REASONING line differs across modes; first GPU run)",
+      NS["check_pre_think_identity"]("qwen3.5-0.8b", "C2") is None)
 check("Gate 5.1: not applicable to Gemma (control token in the system prompt)",
       NS["check_pre_think_identity"]("gemma4-12b-it", "R1") is None)
 res = NS["stage_gate5_identity"](replace(cfgE, ONLY_MODELS=("qwen3.5-0.8b", "gemma4-12b-it")))

@@ -577,7 +577,8 @@ class Config:
     # Gate 5 thresholds. The 99% close-token rate is fixed by PLAN_v4 §7; the ones marked [5A]
     # are frozen after the Phase 5A pilot - None = "pending 5A" (reported, never enforced).
     GATE5_CLOSE_FOUND_MIN: float = 0.99
-    GATE5_IDENTITY_TOL: "float | None" = None        # [5A] max |on - off| of pre_think activations
+    GATE5_IDENTITY_TOL: "float | None" = None        # [5A] max |on - off| of pre_think activations (secondary)
+    GATE5_IDENTITY_MIN_COS: "float | None" = None    # [5A] min cosine(on, off) of pre_think rows (primary; non-CoT tiers)
     GATE5_FORCED_CLOSE_MAX: "float | None" = None    # [5A] forced_close_rate above this = budget-dominated
     GATE5_PARITY_MAE_MAX: "float | None" = None      # [5A] vLLM/HF mean-logprob MAE
     GATE5_PARITY_SPEARMAN_MIN: "float | None" = None  # [5A] vLLM/HF mean-logprob Spearman
@@ -4659,10 +4660,20 @@ def check_pre_think_identity(model: str, tier: str) -> "dict | None":
     """PLAN_v4 §7 Gate 5 check 1: for models whose prompt prefix up to `pre_think` is
     byte-identical across thinking modes (`thinking_toggle == "qwen_kwarg"`), causal
     attention forces the `pre_think` activations to be identical. Returns
-    {"n": rows compared, "max_abs_diff": {pct: max |on - off|}, "max_abs_diff_overall": float}
+    {"n": rows compared, "max_abs_diff": {pct: max |on - off|}, "max_abs_diff_overall": float,
+     "min_cosine": {pct: min row cosine(on, off)}, "min_cosine_overall": float}
     - or None when the model is not such a model or a shard is missing. REPORTS, does
-    not block (the tolerance is frozen in Phase 5A)."""
+    not block (the tolerance is frozen in Phase 5A).
+
+    CoT tiers are excluded: their prompts are NOT identical across modes, because the
+    `REASONING:` instruction is suppressed when thinking is on (PLAN_v4 §3.4). The first
+    GPU smoke run showed exactly this - cosine >= 0.999 on R1, 0.72-0.85 on C2/C4.
+    Cosine is the primary statistic: in bf16, batching on/off sequences of very
+    different lengths moves single elements by ~1e-1 at depth while the vectors stay
+    parallel."""
     if MODEL_SPECS[model].get("thinking_toggle") != "qwen_kwarg":
+        return None
+    if TIER_SPECS.get(tier, {}).get("cot"):
         return None
     a, b = load_activations(model, tier, "off", "pre_think"), load_activations(model, tier, "on", "pre_think")
     if a is None or b is None:
@@ -4674,10 +4685,18 @@ def check_pre_think_identity(model: str, tier: str) -> "dict | None":
     if not common:
         return None
     ia, ibb = [c[0] for c in common], [c[1] for c in common]
-    diffs = {int(p): float(np.abs(ma[p][ia].astype(np.float64) - mb[p][ibb].astype(np.float64)).max())
-             for p in sorted(set(ma) & set(mb))}
+    diffs, coss = {}, {}
+    for p in sorted(set(ma) & set(mb)):
+        x = ma[p][ia].astype(np.float64)
+        y = mb[p][ibb].astype(np.float64)
+        diffs[int(p)] = float(np.abs(x - y).max())
+        den = np.linalg.norm(x, axis=1) * np.linalg.norm(y, axis=1)
+        cos = np.where(den > 0, (x * y).sum(1) / np.where(den > 0, den, 1.0), 1.0)
+        coss[int(p)] = float(cos.min())
     return {"n": len(common), "max_abs_diff": diffs,
-            "max_abs_diff_overall": max(diffs.values()) if diffs else float("nan")}
+            "max_abs_diff_overall": max(diffs.values()) if diffs else float("nan"),
+            "min_cosine": coss,
+            "min_cosine_overall": min(coss.values()) if coss else float("nan")}
 
 
 def stage_gate5_identity(cfg: Config, committed: "dict | None" = None) -> dict:
@@ -7317,9 +7336,13 @@ def gate5_report(signals: pd.DataFrame, cfg: Config, identity: "dict | None" = N
     pending = "pending 5A"
     ident = identity if identity is not None else (json_read(PATHS["derived"] / "gate5_pre_think_identity.json", {}) or {})
     tol = cfg.GATE5_IDENTITY_TOL
+    min_cos = getattr(cfg, "GATE5_IDENTITY_MIN_COS", None)
     id_cells = {c: {"n": v.get("n"), "max_abs_diff": v.get("max_abs_diff_overall"),
+                    "min_cosine": v.get("min_cosine_overall"),
                     "within_tolerance": (None if tol is None or v.get("max_abs_diff_overall") is None
-                                         else bool(v["max_abs_diff_overall"] <= tol))}
+                                         else bool(v["max_abs_diff_overall"] <= tol)),
+                    "cosine_ok": (None if min_cos is None or v.get("min_cosine_overall") is None
+                                  else bool(v["min_cosine_overall"] >= min_cos))}
                 for c, v in ident.items()}
     on = signals[signals["thinking_mode"] == "on"] if len(signals) else signals
     close_cells, forced_cells = {}, {}
