@@ -34,9 +34,10 @@ If you touch nothing else, touch these.
 
 | Field | Default | Notes |
 |---|---|---|
-| `RUN_NAME` | `"prod500"` | Output directory name. Reuse it to resume; change it to fork a clean run. |
+| `RUN_NAME` | `"prod500_reasoning"` | Output directory name. Reuse it to resume; change it to fork a clean run. The default deliberately is not `prod500`, which is frozen. |
 | `SEED` | `20260813` | Seeds sampling, splits, bootstrap, probes, label shuffles. |
 | `SEED_FROM_RUN` | `""` | Copy `data/` + `raw/` from another run under `OUTPUT_ROOT` before starting (e.g. `"prod500"` for a re-tap run like `prod500_5pct`). Empty = start clean. Raises if the named run does not exist. |
+| `EXCLUDE_BANK_PATHS` | `("./confidence_out/prod500/data/question_bank.json",)` | Earlier question banks whose items are removed (by normalised question text) from tiers flagged `exclude_prior_bank` in `TIER_SPECS` (currently `C3`, `C4`). If any active tier is flagged, a missing or unreadable file **raises**; `()` is the explicit opt-out. |
 
 ## Platform
 
@@ -94,7 +95,7 @@ so the second form works on a previous session's raw output.
 | `SKIP_MODELS` / `SKIP_TIERS` | `()` | Blacklist. |
 
 Model keys: `qwen2.5-0.5b-instruct`, `-1.5b-`, `-3b-`, `-7b-instruct`,
-`qwen2.5-7b-base`. Tier keys: `R1 R2 R3 C1 C2 C3`.
+`qwen2.5-7b-base`. Tier keys: `R1 R2 R3 C2 C3 C4` (`C1`/GSM8K was dropped in the reasoning extension; `C3` is now MATH Level 5 only; `C4` is historical AIME 1983–2025, merged from `di-zhang-fdu/AIME_1983_2024` and `opencompass/AIME2025`, both MIT, with `aime_year` stored per item).
 
 ## Question budgets
 
@@ -106,7 +107,7 @@ Model keys: `qwen2.5-0.5b-instruct`, `-1.5b-`, `-3b-`, `-7b-instruct`,
 | `N_MANUAL_CHECK` | `50` | Rows per answer-form in the Gate 1 hand-check sheet. |
 | `SPLIT_FRACTIONS` | `(0.6, 0.2, 0.2)` | train / calibration / test. |
 
-Capped by dataset availability — GSM8K test has only 1319 rows, and a short
+Capped by dataset availability (after de-duplication and prior-bank exclusion), and a short
 tier logs a `tier_short` event rather than silently under-delivering.
 
 > **Small-N floors.** The probe needs ≥20 train and ≥10 calibration rows per
@@ -298,7 +299,7 @@ Layer selection happens on the **calibration split only**, never train or test
 
 | Field | Default | Notes |
 |---|---|---|
-| `NUMERIC_TOLERANCE` | `1e-6` | Relative, for GSM8K. |
+| `NUMERIC_TOLERANCE` | `1e-6` | Relative, for numeric tiers (integer-answer tiers such as AIME also match across leading zeros: `033` == `33`). |
 | `USE_NLI_FALLBACK` | `True` | Local entailment for SimpleQA. Turning this off drops R3 to string matching and will likely fail Gate 1 for that family. |
 | `NLI_MODEL` | `microsoft/deberta-large-mnli` | ~1.6 GB. **Always loaded fp32** — DeBERTa's disentangled attention has fp32-only kernels and throws under bf16. |
 | `NLI_ENTAIL_THRESHOLD` | `0.70` | Bidirectional entailment required. |

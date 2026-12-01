@@ -7,7 +7,7 @@ from typing import Any, Callable, Sequence
 
 SRC = open(Path(__file__).resolve().parents[2] / "confidence_pipeline.py").read()
 tree = ast.parse(SRC)
-WANT = {"normalize_text", "normalize_math", "extract_number", "grade_latex", "grade_numeric",
+WANT = {"normalize_text", "strip_math_wrappers", "normalize_math", "extract_number", "grade_latex", "grade_numeric",
         "math_equal", "_union_find_merge", "union_find_merge", "cluster_answers", "cluster_mass",
         "_numeric_equal", "numeric_equal"}
 ns = {"np": np, "sps": sps, "re": re, "Counter": Counter, "Any": Any,
@@ -17,7 +17,7 @@ ns = {"np": np, "sps": sps, "re": re, "Counter": Counter, "Any": Any,
 # module-level constants the functions close over
 for node in tree.body:
     if isinstance(node, ast.Assign) and any(
-            getattr(t, "id", "") in ("MATH_SUBS", "ARTICLES", "PUNCT_RE") for t in node.targets):
+            getattr(t, "id", "") in ("MATH_SUBS", "ARTICLES", "PUNCT_RE", "_MATH_WRAP_RE", "_MATH_VAR_ASSIGN_RE", "_SIMPLE_FRAC_RE") for t in node.targets):
         exec(compile(ast.Module([node], []), "<x>", "exec"), ns)
 for node in tree.body:
     if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in WANT:

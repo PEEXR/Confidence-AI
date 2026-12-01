@@ -45,7 +45,8 @@ NS = dict(np=np, pd=pd, sps=sps, re=re, json=_json, hashlib=hashlib, warnings=wa
 SKIP_CLASSES = {"NLIGrader", "ActivationTap", "LoadedModel", "Checkpoint", "RunLog", "JudgeConfig"}
 NEED_ASSIGN = {"BUCKETS", "BUCKET_FIXED_VALUES", "LABEL_FREE_FORMATS", "VERBAL_FORMATS",
                "SIGNALS", "QUADRANT_TAXONOMY", "QUADRANT_LABELS", "TIER_SPECS", "MODEL_SPECS",
-               "BET_GAIN", "BET_LOSS", "MATH_SUBS", "ARTICLES", "PUNCT_RE"}
+               "BET_GAIN", "BET_LOSS", "MATH_SUBS", "ARTICLES", "PUNCT_RE",
+               "_MATH_WRAP_RE", "_MATH_VAR_ASSIGN_RE", "_SIMPLE_FRAC_RE"}
 for node in tree.body:
     try:
         if isinstance(node, (ast.Assign, ast.AnnAssign)):

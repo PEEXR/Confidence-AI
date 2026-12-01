@@ -17,6 +17,7 @@ TESTS = [
     ("test_entropy.py", "AUDIT finding 3 — math clustering, weighting, entropy normalisation"),
     ("test_analysis.py", "AUDIT findings 2, 4, 6, 7, 8, 9 — verbal axis, H2/H3, gates, grid"),
     ("test_config.py", "reasoning extension Phase 0 — seeding guard, inert fields, MODEL_EXEC"),
+    ("test_graders.py", "reasoning extension Phase 1 — math grader hardening, tier set"),
 ]
 fails = []
 

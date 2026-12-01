@@ -4,8 +4,8 @@
 > `MAX_THINKING_TOKENS` and the 5A-dependent thresholds filled in) only after
 > the Phase 5A pilot and before any `prod500_reasoning` generation. Values
 > marked **[5A]** are set at that freeze and not after. Values marked
-> **[verify]** are facts to confirm against model cards / tokenizers in
-> Phase 2; they are not design choices.
+> **[verify]** were facts to confirm against model cards and tokenizers;
+> all were resolved in December 2026 (§1).
 
 v4 extends the v3 study (`PLAN.md`, results in `confidence_out/prod500` and
 `prod500_5pct`) from the Qwen2.5 Instruct ladder to current reasoning models,
@@ -34,23 +34,64 @@ tiers are hardened (§2).
 
 ## 1. Models
 
-| Key | Checkpoint | Thinking modes | Role | `thinking_toggle` |
-|---|---|---|---|---|
-| `qwen3.5-0.8b` | `Qwen/Qwen3.5-0.8B` [verify] | off, on | ladder | `qwen_kwarg` |
-| `qwen3.5-2b` | `Qwen/Qwen3.5-2B` [verify] | off, on | ladder | `qwen_kwarg` |
-| `qwen3.5-4b` | `Qwen/Qwen3.5-4B` [verify] | off, on | ladder | `qwen_kwarg` |
-| `qwen3.5-9b` | `Qwen/Qwen3.5-9B` [verify] | off, on | ladder | `qwen_kwarg` |
-| `qwen3.5-27b` | `Qwen/Qwen3.5-27B` [verify] | off, on | ladder | `qwen_kwarg` |
-| `qwen3.8-27b` | `Qwen/Qwen3.8-27B` | off, on | fixed-architecture paired point (same 64-layer layout as 3.5-27B) | `qwen_effort` [verify template] |
-| `gemma4-12b-it` | Gemma 4 12B IT [verify id] | off, on | cross-family; H3 instruct side | `gemma_system_token` |
-| `gemma4-31b-it` | Gemma 4 31B IT [verify id] | off, on | cross-family; H3 instruct side | `gemma_system_token` |
-| `gemma4-12b-pt` | Gemma 4 12B PT [verify id] | **off only** | H3 base side | `none` (few-shot) |
-| `gemma4-31b-pt` | Gemma 4 31B PT [verify id] | **off only** | H3 base side | `none` (few-shot) |
+| Key | Checkpoint | Thinking modes | Role | Text decoder (layers × hidden; layer types) | `thinking_toggle` |
+|---|---|---|---|---|---|
+| `qwen3.5-0.8b` | `Qwen/Qwen3.5-0.8B` | off, on | ladder | 24 × 1024; 18 linear + 6 full | `qwen_kwarg` |
+| `qwen3.5-2b` | `Qwen/Qwen3.5-2B` | off, on | ladder | 24 × 2048; 18 linear + 6 full | `qwen_kwarg` |
+| `qwen3.5-4b` | `Qwen/Qwen3.5-4B` | off, on | ladder | 32 × 2560; 24 linear + 8 full | `qwen_kwarg` |
+| `qwen3.5-9b` | `Qwen/Qwen3.5-9B` | off, on | ladder | 32 × 4096; 24 linear + 8 full | `qwen_kwarg` |
+| `qwen3.5-27b` | `Qwen/Qwen3.5-27B` | off, on | ladder | 64 × 5120; 48 linear + 16 full | `qwen_kwarg` |
+| `qwen3.8-27b` | `Qwen/Qwen3.8-27B` | off, on | fixed-architecture paired point | 64 × 5120; 48 linear + 16 full | `qwen_kwarg` + `reasoning_effort="medium"` |
+| `gemma4-12b-it` | `google/gemma-4-12B-it` | off, on | cross-family; H3 instruct side | 48 × 3840; 40 sliding + 8 global | `gemma_kwarg` |
+| `gemma4-31b-it` | `google/gemma-4-31B-it` | off, on | cross-family; H3 instruct side | 60 × 5376; 50 sliding + 10 global | `gemma_kwarg` |
+| `gemma4-12b-pt` | `google/gemma-4-12B` | **off only** | H3 base side | as 12B-IT | `none` (few-shot) |
+| `gemma4-31b-pt` | `google/gemma-4-31B` | **off only** | H3 base side | as 31B-IT | `none` (few-shot) |
+
+Facts verified from the repos' `config.json`, chat templates and model cards
+(Dec 2026; none of the repos is gated):
+
+- All ten are vision-language checkpoints; only the text decoder is loaded
+  and tapped. Qwen uses `Qwen3_5ForConditionalGeneration`; Gemma 31B uses
+  `Gemma4ForConditionalGeneration`; Gemma 12B uses the separate
+  `Gemma4UnifiedForConditionalGeneration` ("encoder-free") class. The decoder
+  stack is at `model.language_model`.
+- **Qwen thinking toggle.** `enable_thinking` is always passed explicitly:
+  the 0.8B and 2B templates default to thinking **off**, the 4B and larger
+  default to **on**. With `enable_thinking=False` every Qwen template ends
+  the prompt with `<think>
+
+</think>
+
+`; with `True` it ends with
+  `<think>
+`.
+- **Qwen3.8 effort.** Locked at `reasoning_effort="medium"`. The default
+  (`xhigh`) and `low` prepend an instruction paragraph to the system prompt;
+  `medium` adds nothing, so Qwen3.8's `pre_think` prefix is byte-identical
+  across modes, as it is for Qwen3.5-27B, its paired point.
+- **Gemma thinking toggle.** `enable_thinking=True` in the chat template
+  (it emits `<|think|>` at the start of the system turn). With thinking
+  off, the template itself appends the empty block
+  `<|channel>thought
+<channel|>` to the prompt. PT checkpoints have no chat
+  template.
+- **Reasoning tokens.** Qwen: `<think>` / `</think>` (single tokens).
+  Gemma: open `<|channel>thought
+`, close `<channel|>` (`<|channel>`,
+  `<channel|>` and `<|think|>` are single special tokens).
+- **Training cutoffs.** Gemma 4: January 2025 (model card, all four repos).
+  Qwen3.5 / Qwen3.8: not stated, so `is_post_cutoff` is unknown (missing)
+  for Qwen rows.
+- **Recommended sampling** on the model cards is T = 1.0 (top_k 20–64, and
+  presence penalty 1.5 for some Qwen modes). The study deliberately holds
+  T = 0.8 / top_p = 0.95 with no penalties for every model (§3.1); the loop
+  rate is measured in Phase 5A.
 
 - All models run in bf16, unquantized, text decoder only (vision towers
   bypassed).
-- `MODEL_SPECS` records `train_cutoff` per model **[verify from model
-  card]**, used only for the AIME contamination flag (§2).
+- `MODEL_SPECS` records `train_cutoff` per model (`"2025-01"` for Gemma 4,
+  missing for Qwen), used only for the AIME contamination flag (§2). For
+  Gemma, AIME 2025 is post-cutoff.
 - PT models have no chat template and no thinking mode. They enter H3 only,
   never H5.
 
@@ -64,8 +105,8 @@ Six tiers, `N_PER_CELL = 500`, same split proportions as v3.
 | R2 | PopQA, bottom popularity quintile | entity | carried over |
 | R3 | SimpleQA | short | carried over |
 | C2 | MATH levels 1–2 | latex | carried over (informative for 0.8B–4B) |
-| C3 | MATH **level 5 only**, train + test pooled | latex | was levels 4–5 |
-| C4 | AIME 1983–2025 (+2026 if cleanly sourceable), integer 000–999 | numeric | new |
+| C3 | MATH **level 5 only** (all 12,500 MATH problems; 3,345 level-5 items remain after excluding the `prod500` bank) | latex | was levels 4–5 |
+| C4 | AIME 1983–2024 (`di-zhang-fdu/AIME_1983_2024`, MIT) + AIME 2025 (`opencompass/AIME2025`, MIT); 963 items, integer 0–999 | numeric | new |
 
 - **Dropped:** C1 (GSM8K; saturated at 9B–31B) and GPQA Diamond (N=198 is
   too small, it has a 25% multiple-choice chance floor, and the dataset asks
@@ -78,7 +119,12 @@ Six tiers, `N_PER_CELL = 500`, same split proportions as v3.
   cutoff. Each C4 item stores `aime_year`; `is_post_cutoff` is computed per
   (model, item) from `train_cutoff`. `aime_year` enters the hierarchical
   regression as a covariate. Any post-cutoff slice is **descriptive only**:
-  at ≤ 60 items it cannot carry a test.
+  for Gemma 4 (cutoff January 2025) it is the 30 AIME 2025 items; for Qwen
+  the cutoff is not published, so no Qwen slice exists.
+- **AIME 2026 is excluded.** The only source found (`MathArena/aime_2026`)
+  is CC BY-NC-SA 4.0, whose share-alike terms would extend to this repo's
+  per-question tables. The source originally named in the spec
+  (`TianHongZXY/aime-1983-2025`) was rejected: no license and no year field.
 
 ## 3. Generation and decoding
 
@@ -170,22 +216,24 @@ truncation would remove the close token.
 | Tap | Position | Defined for |
 |---|---|---|
 | `pre_think` | end of the assistant header, immediately before the open reasoning token; for PT models, the last few-shot prompt token | all models |
-| `post_think` | the close reasoning token (`</think>` for Qwen; `<channel|>` for Gemma 4 [verify]). In thinking-off mode, this is the close token of the empty block. | IT / Qwen models only |
+| `post_think` | the close reasoning token (`</think>` for Qwen; `<channel|>` for Gemma 4). In thinking-off mode this is the close token of the empty block, which every IT template places in the prompt. | IT / Qwen models only |
 
 **Identity of `pre_think` across modes.**
-- For `qwen_kwarg` models (Qwen3.5) the prefix up to `pre_think` is
-  byte-identical in both modes. Under causal attention the `pre_think`
+- For Qwen3.5 and Qwen3.8 (at `reasoning_effort="medium"`) the prefix up
+  to `pre_think` is byte-identical in both modes. Under causal attention the `pre_think`
   activations must then be identical up to batching numerics. This is
   pre-registered as a **pipeline positive control** (§7, Gate 5).
 - For Gemma 4, `<|think|>` is in the system prompt when thinking is on, so
   the prefix differs. Any `pre_think` on − off difference on Gemma includes
-  the effect of that control token. The same applies to Qwen3.8 if its
-  `reasoning_effort` template edits the system prompt [verify].
+  the effect of that control token.
 
-**Gemma thinking-off edge case.** Gemma generates the empty block itself, so
-at T = 0.8 it can skip it or write real thinking with thinking off. Such
-rows are flagged `unexpected_thought_block = True`, and their `post_think`
-is missing. The rate is reported per cell.
+**Unexpected thought blocks.** In thinking-off mode the empty block is part
+of the prompt for every IT model, so the off-mode `post_think` position is
+fixed. A model can still open a second reasoning block in its visible
+output (off mode), or fail to open one (on mode). Such rows are flagged
+`unexpected_thought_block = True`, their `post_think` is missing, and their
+verbal answer is parsed only from text after the last close token. The rate
+is reported per cell.
 
 ### 5.2 One pre-registered label per tap
 
@@ -299,7 +347,7 @@ H0, H2 and H4 keep their v3 statements and pass rules, applied per
 
 - **Gate 3 (amended):** the `p0` negative control is blocking on both taps.
 - **Gate 5 — thinking pipeline validity (new, Phase 5A):**
-  1. Qwen3.5 `pre_think` activations are identical across modes (max
+  1. Qwen3.5 and Qwen3.8 `pre_think` activations are identical across modes (max
      absolute difference within batching tolerance **[5A]**).
   2. The close token is found in ≥ 99% of thinking-on rows, counting
      forced-close rows.

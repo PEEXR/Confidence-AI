@@ -39,7 +39,7 @@ cfg = Cfg()
 # ---------------- synthetic signals -------------------------------------
 rng = np.random.default_rng(0)
 MODELS = ["qwen2.5-7b-base", "qwen2.5-7b-instruct"]
-TIERS = ["R1", "R2", "C1"]
+TIERS = ["R1", "R2", "C2"]
 rows, bank = [], {t: [] for t in TIERS}
 for t in TIERS:
     for i in range(160):
@@ -99,10 +99,10 @@ h2b = NS["test_h2_quadrants"](sig, bank, cfg, gate1_pass=False,
                               gate3={"c": {"passes": True}})
 check("H2 blocked by failing gate1", h2b["h2_pass"] is False)
 # threshold-degenerate cell detection
-sig_deg = sig.copy(); sig_deg.loc[sig_deg.tier == "C1", "verbal_cal"] = 0.135
+sig_deg = sig.copy(); sig_deg.loc[sig_deg.tier == "C2", "verbal_cal"] = 0.135
 h2c = NS["test_h2_quadrants"](sig_deg, bank, cfg, gate1_pass=True, gate3={"c": {"passes": True}})
 degen = [d["cell"] for d in h2c["threshold_degenerate_cells"]]
-check("degenerate cells flagged", any("C1" in c for c in degen),
+check("degenerate cells flagged", any("C2" in c for c in degen),
       f"-> {degen} (a cell whose verbal_cal never crosses 0.5 must be flagged)")
 
 # ============ H3 — the NaN coercion bug ================================
@@ -514,7 +514,7 @@ sig_nan = sig.copy()
 # but not identical to them — if missingness lined up exactly with a tier, the
 # tier term would absorb it and the indicator would be collinear by
 # construction rather than by data.
-_hardish = (sig_nan.tier == "C1") & (sig_nan.index % 4 != 0)
+_hardish = (sig_nan.tier == "C2") & (sig_nan.index % 4 != 0)
 sig_nan.loc[_hardish, "behavioral_cal"] = np.nan
 h2n = NS["test_h2_quadrants"](sig_nan, bank, cfg, gate1_pass=True, gate3={"c": {"passes": True}})
 check("h2 records other_cal composition", "other_cal_rows_one_component" in h2n,
@@ -538,7 +538,7 @@ check("indicator is used, not silently dropped",
 
 # ============ H1 must declare when its signals cover different cells =====
 sig_part = sig.copy()
-sig_part.loc[sig_part.tier == "C1", "internal_cal"] = np.nan     # Gate 3 dropped this cell
+sig_part.loc[sig_part.tier == "C2", "internal_cal"] = np.nan     # Gate 3 dropped this cell
 h1p = NS["test_h1_signal_calibration"](sig_part, cfg)
 cov = h1p.get("coverage", {})
 check("H1 reports coverage", bool(cov), "-> no coverage block")
@@ -562,10 +562,10 @@ sweep_h4 = pd.DataFrame([
          params_b=7.6, nonfinite_frac=0.0, meets_gate=(pc >= 50), beats_null=True,
          beats_surface=True, probe_C=1.0)
     for m in MODELS for t in TIERS for pc in (0, 25, 50, 75, 100)])
-g3_mixed = {f"{m}__{t}": {"passes": (t != "C1")} for m in MODELS for t in TIERS}
+g3_mixed = {f"{m}__{t}": {"passes": (t != "C2")} for m in MODELS for t in TIERS}
 h4g = NS["test_h4_depth"](sweep_h4, cfg, gate3=g3_mixed)
 check("H4 excludes gate3 failures",
-      sorted(h4g.get("gate3_excluded_cells", [])) == sorted(f"{m}__C1" for m in MODELS),
+      sorted(h4g.get("gate3_excluded_cells", [])) == sorted(f"{m}__C2" for m in MODELS),
       f"-> {h4g.get('gate3_excluded_cells')}; the depth curves are the repo's best finding "
       f"and must not include cells whose p0 control failed")
 check("H4 reports its shrunk grid", h4g.get("coverage_note") is not None,

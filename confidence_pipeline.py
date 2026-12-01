@@ -222,17 +222,6 @@ TIER_SPECS: dict[str, dict] = {
         max_new_tokens=32,
         cot=False,
     ),
-    "C1": dict(
-        label="GSM8K",
-        hf_id="openai/gsm8k",
-        hf_config="main",
-        hf_split="test",
-        family="reasoning",
-        answer_form="numeric",
-        difficulty="—",
-        max_new_tokens=256,
-        cot=True,
-    ),
     "C2": dict(
         label="MATH levels 1–2",
         hf_id="qwedsacf/competition_math",
@@ -244,18 +233,44 @@ TIER_SPECS: dict[str, dict] = {
         max_new_tokens=320,
         cot=True,
     ),
+    # qwedsacf/competition_math's single "train" split already pools all 12,500
+    # MATH problems (the original 7,500 train + 5,000 test), so Level 5 alone
+    # offers 3,628 candidates. `exclude_prior_bank` drops anything that already
+    # appeared in an earlier run's bank (Config.EXCLUDE_BANK_PATHS).
     "C3": dict(
-        label="MATH levels 4–5",
+        label="MATH level 5",
         hf_id="qwedsacf/competition_math",
         hf_config=None,
         hf_split="train",
         family="reasoning",
         answer_form="latex",
-        difficulty="built-in level 4–5",
+        difficulty="built-in level 5",
         max_new_tokens=448,
         cot=True,
+        exclude_prior_bank=True,
+    ),
+    # Historical AIME, integer answers 0-999. Two MIT-licensed sources are merged
+    # in build_tier_rows (hf_id here is the 1983-2024 one; 2025 comes from
+    # AIME_2025_SOURCES). `aime_year` is stored per item in meta.
+    "C4": dict(
+        label="AIME 1983–2025",
+        hf_id="di-zhang-fdu/AIME_1983_2024",
+        hf_config=None,
+        hf_split="train",
+        family="reasoning",
+        answer_form="numeric",
+        difficulty="AIME 1983–2025 (integer 0–999)",
+        max_new_tokens=448,
+        cot=True,
+        exclude_prior_bank=True,
     ),
 }
+
+# AIME 2025 (I and II, 15 items each), merged into tier C4.
+AIME_2025_SOURCES: list[tuple[str, str, str]] = [
+    ("opencompass/AIME2025", "AIME2025-I", "test"),
+    ("opencompass/AIME2025", "AIME2025-II", "test"),
+]
 
 # Fallback repo ids tried in order if the primary fails (HF datasets that lost
 # script support, got renamed, or are gated).
@@ -300,13 +315,20 @@ MODEL_SPECS: dict[str, dict] = {
 @dataclass
 class Config:
     # ---------------------------------------------------------- identity --
-    RUN_NAME: str = "prod500"
+    # Never "prod500": that run is frozen, and a default that names it would let a
+    # bare `python confidence_pipeline.py` write into it.
+    RUN_NAME: str = "prod500_reasoning"
     SEED: int = 20260813
     # Copy data/ + raw/ from another run under OUTPUT_ROOT before starting
     # (e.g. "prod500" to re-tap an existing run on a finer PERCENTILES grid).
     # Empty = start clean. Never inferred: a new run must not silently
     # inherit another run's question bank or generations.
     SEED_FROM_RUN: str = ""
+    # Question banks of earlier runs whose items must not reappear in tiers
+    # flagged `exclude_prior_bank` in TIER_SPECS (matched on normalised question
+    # text). If any ACTIVE tier is flagged, a missing or unreadable file here is
+    # a hard error; `()` is the explicit opt-out.
+    EXCLUDE_BANK_PATHS: tuple[str, ...] = ("./confidence_out/prod500/data/question_bank.json",)
 
     # ---------------------------------------------------------- platform --
     PLATFORM: str = "auto"              # auto | molab | kaggle | colab | local
@@ -913,8 +935,61 @@ def math_level(row: dict) -> int | None:
     return int(m.group(1)) if m else None
 
 
-def build_tier_rows(tier: str, spec: dict, rng: np.random.Generator) -> list[dict]:
+def question_key(q: str) -> str:
+    """Whitespace/case-insensitive identity of a question, for de-dup and leakage checks."""
+    return " ".join(str(q).lower().split())
+
+
+def load_exclusion_keys(paths: Sequence[str], tiers: Sequence[str] = ()) -> set[str]:
+    """Normalised question texts of every item in the given question-bank files.
+
+    `tiers` names the active tiers that need the exclusion; a missing or
+    unreadable file raises, because silently skipping it would let a prior run's
+    items leak into the new tiers. Pass no paths to opt out."""
+    keys: set[str] = set()
+    for raw in paths:
+        pth = Path(raw)
+        if not pth.exists():
+            raise FileNotFoundError(
+                f"exclusion question bank not found: {pth} (required by tier(s) {list(tiers)}; "
+                f"set Config.EXCLUDE_BANK_PATHS=() to opt out explicitly)")
+        try:
+            bank = json.loads(pth.read_text(encoding="utf-8"))
+            n0 = len(keys)
+            for rows_ in bank.values():
+                keys.update(question_key(r["question"]) for r in rows_)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise RuntimeError(f"exclusion question bank unreadable: {pth} "
+                               f"(required by tier(s) {list(tiers)}): {exc}") from exc
+        LOG.log("exclusion_bank_loaded", path=str(pth), keys=len(keys) - n0)
+    return keys
+
+
+def aime_gold_answers(raw) -> list[str] | None:
+    """Canonical integer-string golds from an AIME answer cell.
+
+    '033' -> ['33']; '080 or 081 (both were accepted)' -> ['80', '81']
+    (the numeric grader accepts any of the golds). None if no integer is found."""
+    t = str(raw).strip()
+    if re.fullmatch(r"\d+", t):
+        return [str(int(t))]
+    m = re.fullmatch(r"(\d+)\s*\^\s*\{?\\circ\}?", t)   # 336^\circ -> 336
+    if m:
+        return [str(int(m.group(1)))]
+    if " or " in t:
+        nums = re.findall(r"\d+", t.split("(")[0])
+        if nums:
+            return [str(int(x)) for x in nums]
+    return None
+
+
+def build_tier_rows(tier: str, spec: dict, rng: np.random.Generator,
+                    exclude: set[str] | None = None) -> list[dict]:
     """Return normalised question records for one tier, randomly sampled.
+
+    `exclude` (normalised question texts, see `question_key`) is honoured only
+    for tiers whose spec sets `exclude_prior_bank`; duplicates within the tier
+    are always dropped.
 
     Every record: {qid, tier, question, answers[list of acceptable], meta}
     """
@@ -950,16 +1025,8 @@ def build_tier_rows(tier: str, spec: dict, rng: np.random.Generator) -> list[dic
                           source=source),
             ))
 
-    elif tier == "C1":
-        for i, row in enumerate(ds):
-            ans = gsm8k_answer(row["answer"])
-            rows.append(dict(
-                qid=f"{tier}-{i}", tier=tier, question=row["question"].strip(), answers=[ans],
-                meta=dict(source=source),
-            ))
-
     elif tier in ("C2", "C3"):
-        want = {1, 2} if tier == "C2" else {4, 5}
+        want = {1, 2} if tier == "C2" else {5}
         for i, row in enumerate(ds):
             lvl = math_level(row)
             if lvl not in want:
@@ -972,8 +1039,42 @@ def build_tier_rows(tier: str, spec: dict, rng: np.random.Generator) -> list[dic
                 meta=dict(level=lvl, subject=row.get("type"), source=source),
             ))
 
+    elif tier == "C4":
+        def _add(src_id, year, part, num, q, a):
+            golds = aime_gold_answers(a)
+            if not golds or not q:
+                LOG.log("aime_row_dropped", source=src_id, year=year, answer=str(a)[:40])
+                return
+            rows.append(dict(
+                qid=f"{tier}-{year}-{part or 'x'}-{num}", tier=tier, question=str(q).strip(),
+                answers=golds, meta=dict(aime_year=year, aime_part=part, aime_number=num, source=src_id)))
+
+        for row in ds:                                   # 1983-2024
+            _add(source, int(row["Year"]), row.get("Part"), row.get("Problem Number"),
+                 row["Question"], row["Answer"])
+        for hf_id, cfgname, split in AIME_2025_SOURCES:  # 2025 I and II
+            part = cfgname.rsplit("-", 1)[-1]
+            for n, row in enumerate(hf_load(hf_id, cfgname, split), start=1):
+                _add(hf_id, 2025, part, n, row["question"], row["answer"])
+
     else:
         raise KeyError(f"unknown tier {tier}")
+
+    seen: set[str] = set()
+    barred = exclude if (exclude and spec.get("exclude_prior_bank")) else set()
+    kept, n_dup, n_excl = [], 0, 0
+    for r in rows:
+        k = question_key(r["question"])
+        if k in seen:
+            n_dup += 1
+        elif k in barred:
+            n_excl += 1
+        else:
+            seen.add(k)
+            kept.append(r)
+    if n_dup or n_excl:
+        LOG.log("tier_filtered", tier=tier, duplicates=n_dup, excluded_prior=n_excl, kept=len(kept))
+    rows = kept
 
     # PLAN/TASKS: never take the head of a sorted dataset — always a random sample.
     order = rng.permutation(len(rows))
@@ -1001,6 +1102,8 @@ def build_question_bank(cfg: Config) -> dict[str, list[dict]]:
     want = {
         "tiers": cfg.active_tiers(), "n_per_cell": cfg.N_PER_CELL, "n_pilot": cfg.N_PILOT,
         "seed": cfg.SEED, "splits": list(cfg.SPLIT_FRACTIONS),
+        "tier_defs": {t: [TIER_SPECS[t]["label"], TIER_SPECS[t]["difficulty"]] for t in cfg.active_tiers()},
+        "exclude_banks": list(cfg.EXCLUDE_BANK_PATHS),
     }
     if cfg.RESUME and manifest.get("spec") == want and bank_path.exists():
         LOG.log("bank_reused", tiers=len(want["tiers"]))
@@ -1008,9 +1111,11 @@ def build_question_bank(cfg: Config) -> dict[str, list[dict]]:
 
     rng = np.random.default_rng(cfg.SEED)
     bank: dict[str, list[dict]] = {}
+    flagged = [t for t in cfg.active_tiers() if TIER_SPECS[t].get("exclude_prior_bank")]
+    exclude = load_exclusion_keys(cfg.EXCLUDE_BANK_PATHS, flagged) if flagged else set()
     for tier in cfg.active_tiers():
         spec = TIER_SPECS[tier]
-        pool = build_tier_rows(tier, spec, rng)
+        pool = build_tier_rows(tier, spec, rng, exclude)
         n_take = min(cfg.N_PER_CELL, len(pool))
         if n_take < cfg.N_PER_CELL:
             LOG.log("tier_short", tier=tier, available=len(pool), requested=cfg.N_PER_CELL)
@@ -1428,32 +1533,58 @@ MATH_SUBS = [
 ]
 
 
+_MATH_WRAP_RE = re.compile(r"\\\(|\\\)|\\\[|\\\]")
+_MATH_VAR_ASSIGN_RE = re.compile(r"^[A-Za-z]\s*=\s*(?=[^=\s])")
+_SIMPLE_FRAC_RE = re.compile(r"(-?)(\d+)/(\d+)")
+
+
+def strip_math_wrappers(s: str | None) -> str:
+    r"""Remove presentation wrappers that carry no mathematical content.
+
+    Strips `$...$`, `\( \)` / `\[ \]` delimiters, a trailing sentence period,
+    and ONE leading single-letter assignment (`x = 60`, `B = 6`). Equations in
+    general (`x + y = 3`, `x = y = 2`) are left alone, so a wrong answer cannot
+    be turned into a right one by this step."""
+    t = (s or "").strip()
+    t = _MATH_WRAP_RE.sub("", t).replace("$", "").strip()
+    t = t.rstrip(".").strip()
+    m = _MATH_VAR_ASSIGN_RE.match(t)
+    if m and "=" not in t[m.end():]:
+        t = t[m.end():].strip()
+    return t
+
+
 def normalize_math(s: str) -> str:
-    t = (s or "").strip().strip("$").strip()
+    t = strip_math_wrappers(s)
     for pat, rep in MATH_SUBS:
         t = re.sub(pat, rep, t)
     t = t.replace("dollars", "").replace("$", "")
     if re.fullmatch(r"-?\d+\.0+", t):
         t = t.split(".")[0]
+    if re.fullmatch(r"-?\d+", t):                       # AIME-style zero padding: 033 -> 33
+        t = str(int(t))
+    m = _SIMPLE_FRAC_RE.fullmatch(t)                     # 11/15 -> \frac{11}{15}
+    if m:
+        t = f"{m.group(1)}\\frac{{{int(m.group(2))}}}{{{int(m.group(3))}}}"
     return t.lower()
 
 
 def grade_latex(pred: str, golds: Sequence[str]) -> bool | None:
     if pred is None:
         return None
+    np_ = normalize_math(pred)
+    if np_ and any(np_ == normalize_math(g) for g in golds):
+        return True                                      # equal after normalisation: no need to ask math_verify
     if HAS_MATH_VERIFY:
         try:
             from math_verify import parse as mv_parse, verify as mv_verify
-            p = mv_parse(f"${pred}$")
+            p = mv_parse(f"${strip_math_wrappers(pred)}$")
             for g in golds:
-                if mv_verify(mv_parse(f"${g}$"), p):
+                if mv_verify(mv_parse(f"${strip_math_wrappers(g)}$"), p):
                     return True
             return False
         except Exception:                                # noqa: BLE001 - fall through
             pass
-    np_ = normalize_math(pred)
-    if any(np_ == normalize_math(g) for g in golds):
-        return True
     try:                                                 # numeric equivalence as a last resort
         import sympy
         pv = sympy.sympify(np_.replace("\\frac", "").replace("{", "(").replace("}", ")"))
@@ -4379,7 +4510,9 @@ def test_h4_depth(sweep: pd.DataFrame, cfg: Config, gate3: "dict | None" = None)
         if r["params_b"].nunique() > 2:
             scale = {"spearman_onset_vs_scale": spearman_with_ci(
                 r["params_b"].values, r["onset"].values, cfg.N_BOOTSTRAP, cfg.BOOTSTRAP_CI, cfg.SEED)}
-    # C1 sensitivity analysis: delta excluding C1 cells
+    # C1 sensitivity analysis: delta excluding C1 cells (C1 was dropped from the
+    # tier set in the reasoning extension; this block is then a no-op and
+    # `c1_sensitivity` just mirrors the full-set delta).
     odf_no_c1 = odf[odf.reached & (odf.tier != "C1")]
     ret_no_c1 = odf_no_c1[odf_no_c1.family == "retrieval"]["onset"].values
     rea_no_c1 = odf_no_c1[odf_no_c1.family == "reasoning"]["onset"].values
