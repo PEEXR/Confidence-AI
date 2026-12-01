@@ -1,0 +1,2 @@
+# Chat-template fixtures are byte-compared in tests; never convert line endings.
+tools/tests/fixtures/** -text
