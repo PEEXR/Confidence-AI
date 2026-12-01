@@ -518,6 +518,7 @@ kw = FakeLLM.last_kwargs
 check("engine kwargs", kw["model"] == "Qwen/Qwen3.5-0.8B" and kw["dtype"] == "bfloat16" and kw["seed"] == 7
       and kw["logprobs_mode"] == "raw_logprobs" and kw["limit_mm_per_prompt"] == {"image": 0, "video": 0}
       and kw["gpu_memory_utilization"] == 0.85 and kw["max_model_len"] == 4096
+      and kw["max_num_seqs"] == 256   # vLLM default 1024 exceeded Qwen3.5-27B's Mamba cache on Molab
       and kw["enable_prefix_caching"] is True and kw["download_dir"].replace("\\", "/") == "/cache/hub", kw)
 check("loaded spec carries resolved close id and stop ids",
       lm.spec["reasoning_close_token_id"] == Q_CLOSE and Q_EOT in lm.spec["eot_ids"])

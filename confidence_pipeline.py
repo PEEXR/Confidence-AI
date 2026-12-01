@@ -485,6 +485,10 @@ class Config:
     GEN_BACKEND: str = "vllm"           # vllm | hf   (the HF path stays for parity checks)
     VLLM_GPU_MEM_UTIL: float = 0.90     # vllm.LLM(gpu_memory_utilization=...)
     VLLM_MAX_MODEL_LEN: int = 8192      # vllm.LLM(max_model_len=...): prompt + MAX_THINKING + answer
+    # vllm.LLM(max_num_seqs=...). vLLM's default (1024) fails on the Qwen3.5/3.8 hybrid
+    # models: every in-flight sequence needs one linear-attention (Mamba) state block, and
+    # a 27B at VLLM_GPU_MEM_UTIL=0.90 / 8192 tokens has only ~628 (first Molab benchmark).
+    VLLM_MAX_NUM_SEQS: int = 256
     # Process model (spec §3, strict OS-process separation). vLLM and HF
     # transformers never share a process, and one process builds at most one
     # vLLM engine. data | gen | extract | analysis | all. With GEN_BACKEND="vllm"
@@ -2342,6 +2346,7 @@ def build_vllm_engine(spec: dict, cfg: Config):
         model=spec["hf_id"], dtype="bfloat16", seed=cfg.SEED, logprobs_mode="raw_logprobs",
         limit_mm_per_prompt={"image": 0, "video": 0},
         gpu_memory_utilization=cfg.VLLM_GPU_MEM_UTIL, max_model_len=cfg.VLLM_MAX_MODEL_LEN,
+        max_num_seqs=cfg.VLLM_MAX_NUM_SEQS,
         enable_prefix_caching=True)
     if PATHS["hf_cache"]:
         kwargs["download_dir"] = str(Path(PATHS["hf_cache"]) / "hub")
