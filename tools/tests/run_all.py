@@ -18,6 +18,7 @@ TESTS = [
     ("test_analysis.py", "AUDIT findings 2, 4, 6, 7, 8, 9 — verbal axis, H2/H3, gates, grid"),
     ("test_config.py", "reasoning extension Phase 0 — seeding guard, inert fields, MODEL_EXEC"),
     ("test_graders.py", "reasoning extension Phase 1 — math grader hardening, tier set"),
+    ("test_thinking.py", "reasoning extension Phase 2 — thinking toggles, split_thinking, registry"),
 ]
 fails = []
 

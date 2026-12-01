@@ -242,8 +242,8 @@ Everything lands under `<OUTPUT_ROOT>/<RUN_NAME>/`:
 
 ```
 data/         question_bank.json + manifest
-raw/          {stage}/{model}/{tier}.jsonl   <- every generation, resumable
-activations/  {model}__{tier}.npz            <- one tap per PERCENTILES entry, float32
+raw/          {stage}/{model}/{thinking_mode}/{tier}.jsonl   <- every generation, resumable (prod500: no {thinking_mode})
+activations/  {model}__{tier}__{thinking_mode}.npz            <- one tap per PERCENTILES entry, float32 (prod500: {model}__{tier}.npz)
               + .finiteness.json             <- Gate 3 pre-check
 derived/      graded · entropy · probe_sweep · signals · quadrants
               h0_gate2 · h1_calibration · h2_quadrants · h3_model_delta

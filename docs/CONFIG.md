@@ -8,7 +8,7 @@ Config is **immutable by convention** — override with `replace()` rather than
 mutating, so `CFG.hash()` stays an honest fingerprint of what actually ran:
 
 ```python
-CFG = replace(_BASE_CFG, N_PER_CELL=2000, ONLY_MODELS=("qwen2.5-7b-base",))
+CFG = replace(_BASE_CFG, N_PER_CELL=2000, ONLY_MODELS=("gemma4-12b-pt",))
 ```
 
 `CFG.hash()` is a 12-char SHA-256 over the whole config, stamped onto every
@@ -94,8 +94,11 @@ so the second form works on a previous session's raw output.
 | `ONLY_MODELS` / `ONLY_TIERS` | `()` | Whitelist. **Wins over `SKIP_*`** when non-empty. |
 | `SKIP_MODELS` / `SKIP_TIERS` | `()` | Blacklist. |
 
-Model keys: `qwen2.5-0.5b-instruct`, `-1.5b-`, `-3b-`, `-7b-instruct`,
-`qwen2.5-7b-base`. Tier keys: `R1 R2 R3 C2 C3 C4` (`C1`/GSM8K was dropped in the reasoning extension; `C3` is now MATH Level 5 only; `C4` is historical AIME 1983–2025, merged from `di-zhang-fdu/AIME_1983_2024` and `opencompass/AIME2025`, both MIT, with `aime_year` stored per item).
+Model keys (the ten study models; the Qwen2.5 registry of the frozen `prod500`
+run was replaced, and `prod500` stays reproducible from its own branch):
+`qwen3.5-0.8b`, `qwen3.5-2b`, `qwen3.5-4b`, `qwen3.5-9b`, `qwen3.5-27b`,
+`qwen3.8-27b`, `gemma4-12b-it`, `gemma4-31b-it`, `gemma4-12b-pt`,
+`gemma4-31b-pt`. Tier keys: `R1 R2 R3 C2 C3 C4` (`C1`/GSM8K was dropped in the reasoning extension; `C3` is now MATH Level 5 only; `C4` is historical AIME 1983–2025, merged from `di-zhang-fdu/AIME_1983_2024` and `opencompass/AIME2025`, both MIT, with `aime_year` stored per item).
 
 ## Question budgets
 
@@ -122,9 +125,43 @@ tier logs a `tier_short` event rather than silently under-delivering.
 | `ATTN_IMPL` | `"sdpa"` | Safe on both T4 (sm_75) and Blackwell. **Do not use `flash_attention_2` on T4** — Turing is unsupported. |
 | `BATCH_SIZE` | `0` | `0` = auto-size from free VRAM. Halves automatically on OOM. |
 | `BATCH_SIZE_CAP` | `256` | Ceiling for the autosizer. Raise on a 96 GB card. |
-| `GREEDY_TEMPERATURE` | `0.0` | Formats A/B/C and the extraction pass. |
-| `SAMPLE_TEMPERATURE` | `0.8` | Signal 2. **Asserted ≥ 0.7** — T=0 gives entropy 0 always (PLAN §5). |
-| `SAMPLE_TOP_P` | `0.95` | |
+| `GEN_TEMPERATURE` | `0.8` | Renamed from `SAMPLE_TEMPERATURE`. Used by **every** generation stage (pilot, verbal, forced, sample) in both thinking modes — no greedy pass (PLAN_v4 §3.1). **Asserted ≥ 0.7** by the sample stage — T=0 gives entropy 0 always (PLAN §5). |
+| `GEN_TOP_P` | `0.95` | Renamed from `SAMPLE_TOP_P`; same scope as `GEN_TEMPERATURE`. |
+| `GREEDY_TEMPERATURE` | `0.0` | **EXTRACT stage only**; Phase 3 replaces EXTRACT with reuse of `sample[0]` and removes this field. |
+
+Seeding (HF path): each item has a deterministic seed
+`item_seed(CFG.SEED, qid, variant, thinking_mode)`, stored in every record as
+`item_seed`. HF `generate()` draws from one global RNG per batch and cannot
+seed rows independently, so `torch.manual_seed` is set **per batch** from the
+sorted item seeds (`batch_seed`, also stored). The same batch composition
+reproduces the same text; a resumed run that re-batches differently does not
+(PLAN_v4 §3.1: reproducibility is per-seed, not bitwise). vLLM (Phase 3)
+seeds per request.
+
+### Thinking, budget forcing and backend
+
+| Field | Default | Notes |
+|---|---|---|
+| `THINKING_MODES` | `("off", "on")` | Modes to run. `Config.thinking_modes_for(model)` filters to `("off",)` for models with `supports_thinking=False` (the PT checkpoints). Validated to a non-empty subset of `off`/`on`. |
+| `MAX_THINKING_TOKENS` | `4096` | Thinking budget (frozen from {2048, 4096} at Phase 5A). Until Phase 3's budget forcing, the HF path just adds it to `max_new_tokens` in `on` mode. |
+| `BUDGET_FORCING` | `True` | Phase 3 (Call 1 / Call 2, `forced_close`). Declared now; not yet acted on. |
+| `GEN_BACKEND` | `"vllm"` | `vllm \| hf`; anything else raises. Phase 3 implements the vLLM path; the HF path is what runs today. |
+| `H3_PAIRS` | `(("gemma4-12b-pt","gemma4-12b-it"), ("gemma4-31b-pt","gemma4-31b-it"))` | (base, instruct) pairs for H3, evaluated on `thinking_mode == "off"`. Phase 4 wires the analysis to it. |
+
+Per-model thinking metadata lives in `MODEL_SPECS` (CELL 2): `loader`
+(`image_text_to_text`), `decoder_attr` (`model.language_model`), `arch_family`,
+`thinking_toggle` (`qwen_kwarg` / `gemma_kwarg` / `none`), `supports_thinking`,
+`chat_template_kwargs_on` / `_off` (passed to `apply_chat_template`; Qwen3.8 on
+is `{"enable_thinking": True, "reasoning_effort": "medium"}` — locked, because
+`xhigh`/`low` modify the system prompt and break `pre_think` identity),
+`reasoning_open_token` / `reasoning_close_token`, `train_cutoff`.
+
+Raw generations are written to `raw/{stage}/{model}/{thinking_mode}/{tier}.jsonl`
+and activation shards to `activations/{model}__{tier}__{thinking_mode}.npz`
+(Phase 3 adds the tap suffix). Each record carries `thinking_mode`,
+`thinking_trace`, `thinking_tokens` (trace re-tokenised), `unexpected_thought_block`,
+`close_found`, `visible_text` (the only text parsed), `raw` (special tokens
+stripped, as before) and `raw_special` (special tokens kept).
 | `N_SAMPLES` | `10` | PLAN §5 N=10. The dominant cost term. Also the **fixed** entropy denominator: $H_{\max} = \log N_{\text{SAMPLES}}$. |
 | `ENTROPY_MIN_VALID` | `8` | Below this many parsed samples, `confidence_behavioral` is `NaN`. Previously entropy was normalised by the number of samples that happened to parse, so a question with one parsed answer scored a perfect `1.0` (AUDIT finding 3, 7.9% of rows). |
 | `ENTROPY_LP_WEIGHTED` | `True` | Weight semantic-cluster mass by length-normalised sequence log-probability instead of raw sample counts. |
@@ -145,7 +182,7 @@ Two cheaper routes were measured and rejected:
   implementation detail that can change between versions.
 
 The scoring pass therefore reports the **raw model likelihood**, unwarped by
-`SAMPLE_TEMPERATURE` / `SAMPLE_TOP_P` — the quantity the semantic-entropy
+`GEN_TEMPERATURE` / `GEN_TOP_P` — the quantity the semantic-entropy
 literature uses.
 
 **It is not free.** The pass sees `prompt_len + max_new` token positions per
@@ -433,19 +470,19 @@ SMOKE = False
 
 # PLAN §3 target, two sessions
 CFG = replace(_BASE_CFG, RUN_NAME="full", N_PER_CELL=2000,
-              SKIP_MODELS=("qwen2.5-7b-instruct", "qwen2.5-7b-base"))
+              SKIP_MODELS=("qwen3.5-27b", "qwen3.8-27b", "gemma4-31b-it", "gemma4-31b-pt"))
 # ...then session 2, same RUN_NAME so it resumes the shared bank:
 CFG = replace(_BASE_CFG, RUN_NAME="full", N_PER_CELL=2000,
-              ONLY_MODELS=("qwen2.5-7b-instruct", "qwen2.5-7b-base"))
+              ONLY_MODELS=("qwen3.5-27b", "qwen3.8-27b", "gemma4-31b-it", "gemma4-31b-pt"))
 
 # Kaggle: small models only — 7B cannot finish there
 CFG = replace(_BASE_CFG, RUN_NAME="kaggle", N_PER_CELL=500,
-              SKIP_MODELS=("qwen2.5-7b-instruct", "qwen2.5-7b-base"),
+              SKIP_MODELS=("qwen3.5-27b", "qwen3.8-27b", "gemma4-31b-it", "gemma4-31b-pt"),
               PURGE_WEIGHTS="after_run")
 
 # Small models concurrently (helps: none of them saturate the GPU)
 CFG = replace(_BASE_CFG, MODEL_EXEC="concurrent", MAX_CONCURRENT_MODELS=3,
-              SKIP_MODELS=("qwen2.5-7b-instruct", "qwen2.5-7b-base"))
+              SKIP_MODELS=("qwen3.5-27b", "qwen3.8-27b", "gemma4-31b-it", "gemma4-31b-pt"))
 
 # Semantic Entropy Probes formulation instead of correctness labels
 CFG = replace(_BASE_CFG, PROBE_LABEL="entropy")

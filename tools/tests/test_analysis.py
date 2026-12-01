@@ -39,6 +39,9 @@ cfg = Cfg()
 # ---------------- synthetic signals -------------------------------------
 rng = np.random.default_rng(0)
 MODELS = ["qwen2.5-7b-base", "qwen2.5-7b-instruct"]
+# Phase 2 replaced the real registry; these fixture names are the synthetic
+# prod500-era pair this file tests H2/H3 on, so give them their old specs.
+NS["MODEL_SPECS"] = {m: {"params_b": 7.62, "layers": 28, "hidden": 3584} for m in MODELS}
 TIERS = ["R1", "R2", "C2"]
 rows, bank = [], {t: [] for t in TIERS}
 for t in TIERS:
@@ -278,7 +281,7 @@ _graded3 = pd.DataFrame([dict(model="m", tier="t", qid=q, variant="EXTRACT", sam
                               correct=int(_X[i, 0] > 0)) for i, q in enumerate(_qids)])
 def _run_internal(gate3):
     saved = NS.get("load_activations")
-    NS["load_activations"] = lambda model, tier: (_qids, {0: _X, 50: _X})
+    NS["load_activations"] = lambda model, tier, thinking_mode="off": (_qids, {0: _X, 50: _X})
     try:
         return NS["internal_scores"](pd.DataFrame(_fake_sweep("m__t", "m", "t", 0.8)),
                                      _bank3, _graded3, pd.DataFrame(), {}, _Cfg3(),

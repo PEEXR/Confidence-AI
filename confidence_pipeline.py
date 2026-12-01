@@ -281,29 +281,81 @@ TIER_FALLBACKS: dict[str, list[tuple[str, str | None, str]]] = {
 }
 
 # --------------------------------------------------------------- models ----
-# PLAN §9. `layers` is the transformer block count; percentile→layer index uses
-# it directly (index 0 = embedding output, index L = final block output).
+# PLAN §9 / PLAN_v4 §1. `layers` / `hidden` are the TEXT decoder's block count
+# and width (read from each repo's config.json `text_config`); percentile->layer
+# index uses `layers` directly (index 0 = embedding output, index L = final
+# block output). All ten checkpoints are vision-language repos, so `loader` is
+# "image_text_to_text" and the decoder stack lives at `decoder_attr`.
+#
+# The Qwen2.5 registry of the frozen `prod500` run was REPLACED here, not
+# extended. `prod500` stays reproducible from its own branch/tag (the keys
+# qwen2.5-{0.5b,1.5b,3b,7b}-instruct and qwen2.5-7b-base live there).
+#
+# Per-model thinking fields:
+#   thinking_toggle        qwen_kwarg | gemma_kwarg | none (PT: no chat template)
+#   chat_template_kwargs_* kwargs for apply_chat_template, thinking on / off.
+#                          `enable_thinking` is ALWAYS passed explicitly: the
+#                          Qwen3.5 0.8B/2B templates default to off, 4B+ to on.
+#                          Qwen3.8 is locked at reasoning_effort="medium": the
+#                          default (xhigh) and "low" prepend instructions to the
+#                          system prompt, "medium" adds nothing, so pre_think is
+#                          byte-identical across modes (PLAN_v4 §1, §5.1).
+#   reasoning_open/close   tokens delimiting the thought block (decoded with
+#                          special tokens KEPT). Qwen's open token is in the
+#                          PROMPT when thinking is on; Gemma's is generated.
+#   train_cutoff           "YYYY-MM" from the model card; None = not published.
+def _qwen35(hf_id: str, params_b: float, layers: int, hidden: int) -> dict:
+    return dict(
+        hf_id=hf_id, params_b=params_b, layers=layers, hidden=hidden,
+        chat=True, rung="ladder",
+        loader="image_text_to_text", decoder_attr="model.language_model",
+        arch_family="qwen3.5_hybrid",
+        thinking_toggle="qwen_kwarg", supports_thinking=True,
+        chat_template_kwargs_on={"enable_thinking": True},
+        chat_template_kwargs_off={"enable_thinking": False},
+        reasoning_open_token="<think>", reasoning_close_token="</think>",
+        train_cutoff=None,
+    )
+
+
+def _gemma4(hf_id: str, params_b: float, layers: int, hidden: int, it: bool) -> dict:
+    return dict(
+        hf_id=hf_id, params_b=params_b, layers=layers, hidden=hidden,
+        chat=it, rung="cross-family" if it else "h3-base",
+        loader="image_text_to_text", decoder_attr="model.language_model",
+        arch_family="gemma4_swa_global",
+        thinking_toggle="gemma_kwarg" if it else "none", supports_thinking=it,
+        chat_template_kwargs_on={"enable_thinking": True} if it else None,
+        chat_template_kwargs_off={"enable_thinking": False} if it else None,
+        reasoning_open_token="<|channel>thought\n" if it else None,
+        reasoning_close_token="<channel|>" if it else None,
+        train_cutoff="2025-01",
+    )
+
+
 MODEL_SPECS: dict[str, dict] = {
-    "qwen2.5-0.5b-instruct": dict(
-        hf_id="Qwen/Qwen2.5-0.5B-Instruct", params_b=0.49, layers=24, hidden=896,
-        chat=True, rung="ladder",
-    ),
-    "qwen2.5-1.5b-instruct": dict(
-        hf_id="Qwen/Qwen2.5-1.5B-Instruct", params_b=1.54, layers=28, hidden=1536,
-        chat=True, rung="ladder",
-    ),
-    "qwen2.5-3b-instruct": dict(
-        hf_id="Qwen/Qwen2.5-3B-Instruct", params_b=3.09, layers=36, hidden=2048,
-        chat=True, rung="ladder",
-    ),
-    "qwen2.5-7b-instruct": dict(
-        hf_id="Qwen/Qwen2.5-7B-Instruct", params_b=7.62, layers=28, hidden=3584,
-        chat=True, rung="ladder",
-    ),
-    "qwen2.5-7b-base": dict(
-        hf_id="Qwen/Qwen2.5-7B", params_b=7.62, layers=28, hidden=3584,
-        chat=False, rung="h3-comparison",
-    ),
+    "qwen3.5-0.8b": _qwen35("Qwen/Qwen3.5-0.8B", 0.87, 24, 1024),
+    "qwen3.5-2b":   _qwen35("Qwen/Qwen3.5-2B",   2.27, 24, 2048),
+    "qwen3.5-4b":   _qwen35("Qwen/Qwen3.5-4B",   4.66, 32, 2560),
+    "qwen3.5-9b":   _qwen35("Qwen/Qwen3.5-9B",   9.65, 32, 4096),
+    "qwen3.5-27b":  _qwen35("Qwen/Qwen3.5-27B", 27.78, 64, 5120),
+    "qwen3.8-27b": {
+        **_qwen35("Qwen/Qwen3.8-27B", 27.78, 64, 5120),
+        "rung": "paired-point",
+        "chat_template_kwargs_on": {"enable_thinking": True, "reasoning_effort": "medium"},
+    },
+    "gemma4-12b-it": _gemma4("google/gemma-4-12B-it", 11.95, 48, 3840, True),
+    "gemma4-31b-it": _gemma4("google/gemma-4-31B-it", 30.7, 60, 5376, True),
+    "gemma4-12b-pt": _gemma4("google/gemma-4-12B", 11.95, 48, 3840, False),
+    "gemma4-31b-pt": _gemma4("google/gemma-4-31B", 30.7, 60, 5376, False),
+}
+
+# Trailing strings that are generation terminators, not answer text. Keyed by
+# `arch_family`; read from each repo's tokenizer_config.json (eos / pad) and
+# chat template (`<|im_end|>` / `<turn|>` close an assistant turn).
+FAMILY_EOT_STRINGS: dict[str, tuple[str, ...]] = {
+    "qwen3.5_hybrid": ("<|im_end|>", "<|endoftext|>"),
+    "gemma4_swa_global": ("<turn|>", "<eos>", "<pad>"),
 }
 
 # %%
@@ -376,15 +428,32 @@ class Config:
     ATTN_IMPL: str = "sdpa"             # sdpa is the safe choice on both T4 and Blackwell
     BATCH_SIZE: int = 0                 # 0 = auto-size from free VRAM
     BATCH_SIZE_CAP: int = 256
-    GREEDY_TEMPERATURE: float = 0.0     # formats A/B/C + extraction pass
-    SAMPLE_TEMPERATURE: float = 0.8     # PLAN §5: must be in 0.7–1.0
-    SAMPLE_TOP_P: float = 0.95
+    # PLAN_v4 §3.1: ONE decoding policy for every generation stage (pilot,
+    # verbal, forced, sample) in both thinking modes — no greedy pass anywhere.
+    GEN_TEMPERATURE: float = 0.8        # must be in 0.7–1.0 (PLAN §5: entropy needs variance)
+    GEN_TOP_P: float = 0.95
+    # Phase 3: EXTRACT is replaced by reuse of sample[0]; until then the extract
+    # stage keeps its own legacy temperature, which is why this field survives.
+    GREEDY_TEMPERATURE: float = 0.0     # EXTRACT stage only (Phase 3 removes it)
     N_SAMPLES: int = 10                 # PLAN §5 N=10
     # Entropy is normalised by log(N_SAMPLES), never by the number of samples
     # that happened to parse; a question below ENTROPY_MIN_VALID is NaN, not 1.0.
     ENTROPY_MIN_VALID: int = 8          # < this many parsed samples -> NaN
     ENTROPY_LP_WEIGHTED: bool = True    # Rao-Blackwellise cluster mass by sequence log-probs
     N_FEWSHOT_BASE: int = 4             # few-shot exemplars for the base model
+
+    # --------------------------------------------- thinking / backend ----
+    # PLAN_v4 §1, §3. PT models (supports_thinking=False) are filtered to
+    # ("off",) by `thinking_modes_for`.
+    THINKING_MODES: tuple[str, ...] = ("off", "on")
+    MAX_THINKING_TOKENS: int = 4096     # [5A] frozen from {2048, 4096} after the pilot
+    BUDGET_FORCING: bool = True         # Phase 3 implements the Call-1/Call-2 forcing
+    GEN_BACKEND: str = "vllm"           # vllm | hf   (Phase 3; the HF path is what runs today)
+    # (base, instruct) pairs for H3, evaluated on thinking_mode == "off".
+    H3_PAIRS: tuple[tuple[str, str], ...] = (
+        ("gemma4-12b-pt", "gemma4-12b-it"),
+        ("gemma4-31b-pt", "gemma4-31b-it"),
+    )
 
     # ------------------------------------------- model execution policy ---
     MODEL_EXEC: str = "sequential"      # sequential | concurrent
@@ -496,6 +565,19 @@ class Config:
             return torch.float32
         return torch.bfloat16 if DEVICES["bf16"] else torch.float16
 
+    def __post_init__(self) -> None:
+        if self.GEN_BACKEND not in ("vllm", "hf"):
+            raise ValueError(f"GEN_BACKEND must be 'vllm' or 'hf', got {self.GEN_BACKEND!r}")
+        bad = [m for m in self.THINKING_MODES if m not in ("off", "on")]
+        if bad or not self.THINKING_MODES:
+            raise ValueError(f"THINKING_MODES must be a non-empty subset of ('off','on'), got {self.THINKING_MODES!r}")
+
+    def thinking_modes_for(self, model: str) -> tuple[str, ...]:
+        """Modes to run for `model`: PT checkpoints have no thinking mode."""
+        if not MODEL_SPECS[model]["supports_thinking"]:
+            return ("off",)
+        return tuple(self.THINKING_MODES)
+
     def active_models(self) -> list[str]:
         names = list(MODEL_SPECS)
         if self.ONLY_MODELS:
@@ -531,7 +613,7 @@ CFG = replace(
     _BASE_CFG,
     RUN_NAME="smoke", N_PILOT=5, N_PER_CELL=5, N_AGREEMENT=5, N_MANUAL_CHECK=5,
     N_SAMPLES=3, N_BOOTSTRAP=200,
-    ONLY_MODELS=("qwen2.5-0.5b-instruct",),
+    ONLY_MODELS=("qwen3.5-0.8b",),
     COMMIT_CELLS_OUTSIDE_BAND=True,
     USE_NLI_FALLBACK=False,
 ) if SMOKE else _BASE_CFG
@@ -544,12 +626,12 @@ CFG = replace(
 #               STAGES=("data", "verbal", "grade", "stats", "figures", "tables", "report"))
 #
 # Session 1 of 2 — small models, leave the 7B pair for session 2:
-# CFG = replace(CFG, RUN_NAME="s1", SKIP_MODELS=("qwen2.5-7b-instruct", "qwen2.5-7b-base"),
+# CFG = replace(CFG, RUN_NAME="s1", SKIP_MODELS=("qwen3.5-27b", "qwen3.8-27b", "gemma4-31b-it", "gemma4-31b-pt"),
 #               MODEL_EXEC="concurrent", MAX_CONCURRENT_MODELS=3)
 #
-# Session 2 of 2 — the 7B pair only (resumes shared question bank):
+# Session 2 of 2 — the large models only (resumes shared question bank):
 # CFG = replace(CFG, RUN_NAME="s1",
-#               ONLY_MODELS=("qwen2.5-7b-instruct", "qwen2.5-7b-base"))
+#               ONLY_MODELS=("qwen3.5-27b", "qwen3.8-27b", "gemma4-31b-it", "gemma4-31b-pt"))
 #
 # Fine 5% probe sweep isolated run (preserves prod500 25-pp baseline):
 # CFG = replace(
@@ -1190,9 +1272,11 @@ def reasoning_block(cot: bool) -> str:
     return "REASONING: <at most 3 short sentences of working>\n" if cot else ""
 
 
-def instruction(variant: str, tier_spec: dict) -> str:
+def instruction(variant: str, tier_spec: dict, thinking_mode: str = "off") -> str:
     style = ANSWER_STYLE[tier_spec["answer_form"]]
-    cot = tier_spec["cot"]
+    # PLAN_v4 §3.4: the prompted REASONING line would compete with the native
+    # thought block, so it is suppressed when thinking is on.
+    cot = tier_spec["cot"] and thinking_mode != "on"
     lines = reasoning_block(cot)
     if variant == "A":
         body = (
@@ -1269,17 +1353,31 @@ FEWSHOT_POOL["EXTRACT"] = FEWSHOT_POOL["FORCED"]
 
 
 def build_prompt(variant: str, question: str, tier_spec: dict, model_spec: dict,
-                 tokenizer, cfg: Config) -> str:
-    """Return the fully-rendered prompt string for one (variant, question)."""
-    instr = instruction(variant, tier_spec)
+                 tokenizer, cfg: Config, thinking_mode: str) -> str:
+    """Return the fully-rendered prompt string for one (variant, question, mode).
+
+    `thinking_mode` ("off" | "on") is passed to the chat template through the
+    model's own `chat_template_kwargs_on/_off` — never by hand-editing the
+    prompt. Empty thought blocks that a template inserts in "off" mode are KEPT
+    (PLAN_v4 §3.4: stripping them puts the model out of distribution).
+    """
+    if thinking_mode not in ("off", "on"):
+        raise ValueError(f"thinking_mode must be 'off' or 'on', got {thinking_mode!r}")
+    instr = instruction(variant, tier_spec, thinking_mode)
     if model_spec["chat"]:
+        if thinking_mode == "on" and not model_spec["supports_thinking"]:
+            raise ValueError(f"{model_spec['hf_id']} has no thinking mode")
+        kwargs = model_spec["chat_template_kwargs_on" if thinking_mode == "on"
+                            else "chat_template_kwargs_off"] or {}
         msgs = [
             {"role": "system", "content": "You are a precise assistant. You always reply in the exact requested format."},
             {"role": "user", "content": f"{instr}\nQuestion: {question}"},
         ]
-        return tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+        return tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True,
+                                             **kwargs)
 
-    # Base model: instruction + few-shot completion, no chat template.
+    # Base model: instruction + few-shot completion, no chat template, no thinking.
+    assert thinking_mode == "off", "PT / base models have no thinking mode"
     shots = FEWSHOT_POOL[variant][: cfg.N_FEWSHOT_BASE]
     parts = [instr.rstrip(), ""]
     for q, a in shots:
@@ -1454,8 +1552,110 @@ def parse_confidence_bucket(raw: str | None) -> str | None:
     return None
 
 
+def decode_generation(tokenizer, ids) -> str:
+    """Decode a generated continuation with special tokens KEPT.
+
+    Gemma 4's `<|channel>` / `<channel|>` and Qwen's `</think>` are what
+    `split_thinking` localises; `skip_special_tokens=True` would erase them.
+    Trailing pad / end-of-turn strings come along and are stripped later, by
+    `split_thinking`, from the visible text only.
+    """
+    if hasattr(ids, "tolist"):
+        ids = ids.tolist()
+    return tokenizer.decode(ids, skip_special_tokens=False)
+
+
+def _strip_trailing_eot(text: str, spec: dict) -> str:
+    """Remove trailing end-of-turn / eos / pad strings (and the whitespace between them)."""
+    eots = FAMILY_EOT_STRINGS.get(spec.get("arch_family"), ())
+    t = (text or "").rstrip()
+    changed = True
+    while changed:
+        changed = False
+        for e in eots:
+            if t.endswith(e):
+                t = t[: -len(e)].rstrip()
+                changed = True
+    return t
+
+
+def split_thinking(text: str, model_spec: dict, thinking_mode: str) -> dict:
+    """Split a generated continuation into thought trace and visible answer.
+
+    `text` is the GENERATED continuation only, decoded with special tokens
+    kept (`decode_generation`). Returns
+        thinking_trace           str | None
+        visible_text             str   (trailing eos / end-of-turn / pad stripped)
+        unexpected_thought_block bool  (PLAN_v4 §5.1)
+        close_found              bool  (a reasoning close token was seen)
+
+    mode "on"
+      Qwen: the PROMPT already ends with `<think>\n`, so the trace is
+        everything before the first close token.
+      Gemma: the generation should start with `<|channel>thought\n`; trace is
+        what lies between it and the first `<channel|>`. No open token ->
+        unexpected_thought_block; the text before the close token is still
+        taken as the trace.
+      No close token -> close_found=False, trace = whole text, visible = ""
+        (budget forcing, Phase 3, handles this).
+    mode "off"
+      The empty thought block is in the PROMPT, so the generation should
+      contain neither token. If it does, unexpected_thought_block=True and
+      visible_text is whatever follows the LAST close token (or the text after
+      a stray open token when no close appears).
+    PT models (no reasoning tokens) return the text unchanged.
+    """
+    op, cl = model_spec.get("reasoning_open_token"), model_spec.get("reasoning_close_token")
+    text = text or ""
+    res = {"thinking_trace": None, "visible_text": "", "unexpected_thought_block": False,
+           "close_found": False}
+    if not op or not cl:
+        res["visible_text"] = _strip_trailing_eot(text, model_spec).strip()
+        return res
+    gemma = model_spec.get("arch_family") == "gemma4_swa_global"
+
+    if thinking_mode == "on":
+        body = text
+        if gemma:
+            i = body.find(op)
+            if i < 0:
+                res["unexpected_thought_block"] = True
+            else:
+                body = body[i + len(op):]
+        elif body.lstrip().startswith(op.strip()):     # re-opened a block the prompt left open
+            res["unexpected_thought_block"] = True
+            body = body.lstrip()[len(op.strip()):].lstrip("\n")
+        j = body.find(cl)
+        if j < 0:
+            res["thinking_trace"] = body
+            res["visible_text"] = ""
+            return res
+        res["close_found"] = True
+        res["thinking_trace"] = body[:j]
+        res["visible_text"] = _strip_trailing_eot(body[j + len(cl):], model_spec).strip()
+        return res
+
+    # thinking off
+    j = text.rfind(cl)
+    k = text.rfind(op.strip())
+    if j >= 0:
+        res["unexpected_thought_block"] = True
+        res["close_found"] = True
+        res["visible_text"] = _strip_trailing_eot(text[j + len(cl):], model_spec).strip()
+    elif k >= 0:
+        res["unexpected_thought_block"] = True
+        res["visible_text"] = _strip_trailing_eot(text[k + len(op.strip()):], model_spec).strip()
+    else:
+        res["visible_text"] = _strip_trailing_eot(text, model_spec).strip()
+    return res
+
+
 def parse_response(variant: str, text: str, fewshot: bool = False) -> dict:
-    """Never raises. `parse_ok` is False when the required fields are absent."""
+    """Never raises. `parse_ok` is False when the required fields are absent.
+
+    `text` must be the VISIBLE text (after the reasoning close token, from
+    `split_thinking`): KEY: VALUE lines inside a thought trace are never read.
+    """
     out: dict[str, Any] = {"raw_len": len(text or ""), "parse_ok": False}
     ans = clean_answer(grab(text, "ANSWER", fewshot))
     out["reasoning"] = grab(text, "REASONING", fewshot)
@@ -1813,7 +2013,14 @@ def load_model(name: str, cfg: Config) -> LoadedModel:
     tok = AutoTokenizer.from_pretrained(spec["hf_id"], padding_side="left", trust_remote_code=False)
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
-    model = AutoModelForCausalLM.from_pretrained(
+    if spec.get("loader") == "image_text_to_text":
+        # All ten study checkpoints are VLM repos. The text decoder is at
+        # `spec["decoder_attr"]`; the vision tower is simply never called.
+        from transformers import AutoModelForImageTextToText
+        auto_cls = AutoModelForImageTextToText
+    else:
+        auto_cls = AutoModelForCausalLM
+    model = auto_cls.from_pretrained(
         spec["hf_id"],
         torch_dtype=cfg.resolved_dtype(),
         attn_implementation=cfg.ATTN_IMPL,
@@ -2125,7 +2332,7 @@ def sequence_logprobs(lm: LoadedModel, sequences: "torch.Tensor", prompt_len: in
       versions. Measured directly: it differs from both.
 
     So the likelihood is recomputed exactly. This is the raw model
-    distribution, unwarped by SAMPLE_TEMPERATURE / SAMPLE_TOP_P, which is the
+    distribution, unwarped by GEN_TEMPERATURE / GEN_TOP_P, which is the
     quantity the semantic-entropy literature uses.
 
     Length-normalised (mean, not sum): a long correct answer must not rank
@@ -2230,11 +2437,41 @@ def sequence_logprobs(lm: LoadedModel, sequences: "torch.Tensor", prompt_len: in
     return out
 
 
+def item_seed(cfg: Config, qid: str, variant: str, thinking_mode: str) -> int:
+    """Deterministic per-item seed from (CFG.SEED, qid, variant, thinking_mode).
+
+    PLAN_v4 §3.1: sampling is non-greedy everywhere, so every generation is
+    tied to a fixed seed. 31-bit so it fits every RNG API.
+    """
+    h = hashlib.sha256(f"{cfg.SEED}|{qid}|{variant}|{thinking_mode}".encode()).digest()
+    return int.from_bytes(h[:4], "big") & 0x7FFFFFFF
+
+
+def batch_seed(item_seeds: Sequence[int]) -> int:
+    """One seed for a whole batch, derived from its members' item seeds.
+
+    HF `generate()` draws from the single global torch RNG for the whole batch,
+    so it cannot seed rows independently (vLLM can, per request — Phase 3). The
+    HF path therefore seeds PER BATCH, deterministically from the sorted item
+    seeds: the same batch composition reproduces the same text, but a resumed
+    run that re-batches different questions together will not be bit-identical
+    (PLAN_v4 §3.1 consequence 3: reproducibility is per-seed, not bitwise).
+    """
+    h = hashlib.sha256(",".join(str(x) for x in sorted(item_seeds)).encode()).digest()
+    return int.from_bytes(h[:4], "big") & 0x7FFFFFFF
+
+
 @torch.no_grad()
 def generate_batch(lm: LoadedModel, prompts: list[str], max_new_tokens: int,
                    temperature: float, top_p: float, n_return: int,
-                   tap: "ActivationTap | None" = None
-                   ) -> tuple[list[list[str]], dict, "list[list[float]] | None"]:
+                   tap: "ActivationTap | None" = None, seed: "int | None" = None
+                   ) -> tuple[list[list[str]], dict, "list[list[float]] | None", list[list[str]]]:
+    """Returns (texts, acts, logprobs, stripped_texts).
+
+    `texts` are decoded with special tokens KEPT (`decode_generation`), because
+    `split_thinking` needs the reasoning delimiters; `stripped_texts` is the old
+    `skip_special_tokens=True` decode, kept as the backward-compatible `raw`.
+    """
     tok = lm.tokenizer
     enc = tok(prompts, return_tensors="pt", padding=True, truncation=True, max_length=1536)
     enc = {k: v.to(lm.hidden_device) for k, v in enc.items()}
@@ -2262,6 +2499,8 @@ def generate_batch(lm: LoadedModel, prompts: list[str], max_new_tokens: int,
     )
     if do_sample:
         gen_kwargs.update(temperature=float(temperature), top_p=float(top_p))
+    if seed is not None:
+        torch.manual_seed(int(seed))                 # seeds CPU and all CUDA devices
     out = lm.model.generate(**enc, **gen_kwargs)
     plen = enc["input_ids"].shape[1]
     if want_lp:
@@ -2278,19 +2517,41 @@ def generate_batch(lm: LoadedModel, prompts: list[str], max_new_tokens: int,
                                      attention_mask=full_mask)
     else:
         logprobs = None
-    texts = tok.batch_decode(out[:, plen:], skip_special_tokens=True)
+    texts = [decode_generation(tok, row) for row in out[:, plen:]]
+    stripped = tok.batch_decode(out[:, plen:], skip_special_tokens=True)
     grouped = [texts[i * n_return : (i + 1) * n_return] for i in range(len(prompts))]
+    grouped_stripped = [stripped[i * n_return : (i + 1) * n_return] for i in range(len(prompts))]
     lp_grouped = ([logprobs[i * n_return : (i + 1) * n_return] for i in range(len(prompts))]
                   if logprobs is not None else None)
-    return grouped, acts, lp_grouped
+    return grouped, acts, lp_grouped, grouped_stripped
+
+
+def count_thinking_tokens(tokenizer, trace: "str | None") -> int:
+    """Token count of a thinking trace: the trace text re-tokenised (no special
+    tokens added). Re-encoding rather than counting generated ids keeps this
+    independent of padding and of where the close token landed in the batch; it
+    can differ from the generated-id count by a token or two at the boundaries.
+    """
+    if not trace:
+        return 0
+    return int(len(tokenizer(trace, add_special_tokens=False)["input_ids"]))
 
 
 def run_generation(lm: LoadedModel, items: list[dict], variant: str, tier: str, cfg: Config,
                    ckpt: Checkpoint, n_return: int = 1, temperature: float | None = None,
-                   capture_activations: bool = False, force_todo: bool = False) -> dict:
-    """Drive one (model, tier, variant) pass with resume, OOM backoff, and
-    periodic cache clearing. Returns a stats dict for the ledger."""
+                   capture_activations: bool = False, force_todo: bool = False,
+                   thinking_mode: str = "off") -> dict:
+    """Drive one (model, tier, variant, thinking_mode) pass with resume, OOM
+    backoff, and periodic cache clearing. Returns a stats dict for the ledger.
+
+    `temperature=None` means the study-wide `GEN_TEMPERATURE` (PLAN_v4 §3.1: no
+    greedy pass); the legacy EXTRACT stage still passes its own value.
+    """
     tier_spec = TIER_SPECS[tier]
+    # With thinking on, the thought trace spends tokens before the answer.
+    # Budget forcing (Phase 3) caps it exactly; until then the HF path simply
+    # widens the generation budget by MAX_THINKING_TOKENS.
+    max_new = tier_spec["max_new_tokens"] + (cfg.MAX_THINKING_TOKENS if thinking_mode == "on" else 0)
     todo = items if force_todo else [it for it in items if not ckpt.has(qid=it["qid"], variant=variant)]
     stats = {"requested": len(items), "todo": len(todo), "generated": 0, "parse_ok": 0,
              "oom_backoffs": 0, "seconds": 0.0, "out_tokens": 0}
@@ -2298,7 +2559,7 @@ def run_generation(lm: LoadedModel, items: list[dict], variant: str, tier: str, 
         return stats
 
     bs = auto_batch_size(lm.spec, tier_spec, cfg, n_return)
-    temp = cfg.GREEDY_TEMPERATURE if temperature is None else temperature
+    temp = cfg.GEN_TEMPERATURE if temperature is None else temperature
     tap = ActivationTap(lm, cfg.PERCENTILES) if capture_activations else None
     act_store: dict[int, list[np.ndarray]] = defaultdict(list)
     act_qids: list[str] = []
@@ -2310,11 +2571,13 @@ def run_generation(lm: LoadedModel, items: list[dict], variant: str, tier: str, 
         i = 0
         while i < len(todo):
             chunk = todo[i : i + bs]
-            prompts = [build_prompt(variant, it["question"], tier_spec, lm.spec, lm.tokenizer, cfg)
-                       for it in chunk]
+            prompts = [build_prompt(variant, it["question"], tier_spec, lm.spec, lm.tokenizer, cfg,
+                                    thinking_mode) for it in chunk]
+            seeds = [item_seed(cfg, it["qid"], variant, thinking_mode) for it in chunk]
             try:
-                gens, acts, lps = generate_batch(lm, prompts, tier_spec["max_new_tokens"], temp,
-                                                 cfg.SAMPLE_TOP_P, n_return, tap)
+                gens, acts, lps, gens_raw = generate_batch(lm, prompts, max_new, temp,
+                                                           cfg.GEN_TOP_P, n_return, tap,
+                                                           seed=batch_seed(seeds))
             except torch.cuda.OutOfMemoryError:
                 free_cuda()
                 stats["oom_backoffs"] += 1
@@ -2328,16 +2591,29 @@ def run_generation(lm: LoadedModel, items: list[dict], variant: str, tier: str, 
                 continue
 
             for j, it in enumerate(chunk):
-                texts = gens[j]
+                texts = gens[j]                       # special tokens kept
+                splits = [split_thinking(t, lm.spec, thinking_mode) for t in texts]
                 # base models have no chat template and run few-shot, so their
-                # output must be cut at the first self-generated question
-                parsed = [parse_response(variant, t, fewshot=not lm.spec["chat"])
-                          for t in texts]
+                # output must be cut at the first self-generated question.
+                # Parsing reads ONLY the visible text (after the close token).
+                parsed = [parse_response(variant, sp["visible_text"], fewshot=not lm.spec["chat"])
+                          for sp in splits]
+                think_toks = [count_thinking_tokens(lm.tokenizer, sp["thinking_trace"])
+                              for sp in splits]
+                one = n_return == 1
                 rec = {
                     "qid": it["qid"], "variant": variant, "tier": tier, "model": lm.name,
+                    "thinking_mode": thinking_mode,
                     "split": it["split"], "is_pilot": it.get("is_pilot", False),
                     "is_agreement": it.get("is_agreement", False),
-                    "n_return": n_return, "temperature": temp,
+                    "n_return": n_return, "temperature": temp, "top_p": cfg.GEN_TOP_P,
+                    "item_seed": seeds[j], "batch_seed": batch_seed(seeds),
+                    "thinking_trace": splits[0]["thinking_trace"] if one else [sp["thinking_trace"] for sp in splits],
+                    "thinking_tokens": think_toks[0] if one else think_toks,
+                    "unexpected_thought_block": splits[0]["unexpected_thought_block"] if one
+                        else [sp["unexpected_thought_block"] for sp in splits],
+                    "close_found": splits[0]["close_found"] if one else [sp["close_found"] for sp in splits],
+                    "visible_text": splits[0]["visible_text"] if one else [sp["visible_text"] for sp in splits],
                     "parsed": parsed if n_return > 1 else parsed[0],
                     "parse_ok": (sum(p["parse_ok"] for p in parsed) / len(parsed)) if n_return > 1
                                 else parsed[0]["parse_ok"],
@@ -2346,7 +2622,11 @@ def run_generation(lm: LoadedModel, items: list[dict], variant: str, tier: str, 
                 if lps is not None:
                     rec["seq_logprob"] = [None if not np.isfinite(x) else float(x) for x in lps[j]]
                 if cfg.SAVE_RAW_TEXT:
-                    rec["raw"] = texts if n_return > 1 else texts[0]
+                    # `raw` keeps its pre-Phase-2 meaning: the decode with special
+                    # tokens STRIPPED. `raw_special` is the same generation with
+                    # them kept (what split_thinking read).
+                    rec["raw"] = gens_raw[j] if n_return > 1 else gens_raw[0 + j][0]
+                    rec["raw_special"] = texts if n_return > 1 else texts[0]
                 ckpt.add(rec)
                 stats["generated"] += 1
                 stats["parse_ok"] += float(rec["parse_ok"])
@@ -2369,17 +2649,22 @@ def run_generation(lm: LoadedModel, items: list[dict], variant: str, tier: str, 
             tap.close()
 
     if act_store and cfg.SAVE_ACTIVATIONS:
-        save_activations(lm.name, tier, act_qids, act_store, cfg)
+        save_activations(lm.name, tier, thinking_mode, act_qids, act_store, cfg)
 
     stats["seconds"] = round(time.time() - t0, 1)
     stats["parse_rate"] = stats["parse_ok"] / max(stats["generated"], 1)
     return stats
 
 
-def save_activations(model: str, tier: str, qids: list[str],
+def acts_path(model: str, tier: str, thinking_mode: str) -> Path:
+    """Activation shard. Phase 3 appends the tap suffix (`__pre_think` / `__post_think`)."""
+    return PATHS["acts"] / f"{model}__{tier}__{thinking_mode}.npz"
+
+
+def save_activations(model: str, tier: str, thinking_mode: str, qids: list[str],
                       store: dict[int, list[np.ndarray]], cfg: Config) -> None:
-    """Append-safe shard per (model, tier). Stored float32 per PLAN §16."""
-    path = PATHS["acts"] / f"{model}__{tier}.npz"
+    """Append-safe shard per (model, tier, thinking_mode). Stored float32 per PLAN §16."""
+    path = acts_path(model, tier, thinking_mode)
     payload = {"qids": np.array(qids, dtype=object)}
     fin: dict[str, dict] = {}
     for p, chunks in store.items():
@@ -2419,8 +2704,8 @@ def save_activations(model: str, tier: str, qids: list[str],
         payload = merged_payload
         fin = {k: finiteness_stats(payload[k]) for k in payload if k.startswith("p")}
     (np.savez_compressed if cfg.COMPRESS_ACTIVATIONS else np.savez)(path, **payload)
-    json_write(PATHS["acts"] / f"{model}__{tier}.finiteness.json", fin)
-    LOG.log("activations_saved", model=model, tier=tier, n=len(payload["qids"]),
+    json_write(path.with_suffix(".finiteness.json"), fin)
+    LOG.log("activations_saved", model=model, tier=tier, thinking_mode=thinking_mode, n=len(payload["qids"]),
             nonfinite=max((v["nonfinite_frac"] for v in fin.values()), default=0.0))
 
 
@@ -2439,12 +2724,15 @@ def purge_all_weights() -> None:
 RAW_KEYS = ("qid", "variant")
 
 
-def raw_path(stage: str, model: str, tier: str) -> Path:
-    return PATHS["raw"] / stage / model / f"{tier}.jsonl"
+def raw_path(stage: str, model: str, tier: str, thinking_mode: str) -> Path:
+    """raw/{stage}/{model}/{thinking_mode}/{tier}.jsonl — disjoint per
+    (model, tier, thinking_mode), so two notebooks never share a file."""
+    return PATHS["raw"] / stage / model / thinking_mode / f"{tier}.jsonl"
 
 
-def open_ckpt(stage: str, model: str, tier: str, cfg: Config) -> Checkpoint:
-    return Checkpoint(raw_path(stage, model, tier), RAW_KEYS, cfg.CHECKPOINT_EVERY, cfg.RESUME)
+def open_ckpt(stage: str, model: str, tier: str, thinking_mode: str, cfg: Config) -> Checkpoint:
+    return Checkpoint(raw_path(stage, model, tier, thinking_mode), RAW_KEYS,
+                      cfg.CHECKPOINT_EVERY, cfg.RESUME)
 
 
 def cell_items(bank: dict, tier: str, subset: str) -> list[dict]:
@@ -2456,17 +2744,19 @@ def cell_items(bank: dict, tier: str, subset: str) -> list[dict]:
     return rows
 
 
-def stage_pilot(lm: LoadedModel, bank: dict, cfg: Config) -> dict:
+def stage_pilot(lm: LoadedModel, bank: dict, cfg: Config, thinking_mode: str) -> dict:
     """100 questions/cell, Format FORCED (plain answer), to place the cell in
     the 25–80% accuracy band before committing compute (PLAN §3)."""
     out = {}
     for tier in cfg.active_tiers():
-        with open_ckpt("pilot", lm.name, tier, cfg) as ck:
-            out[tier] = run_generation(lm, cell_items(bank, tier, "pilot"), "FORCED", tier, cfg, ck)
+        with open_ckpt("pilot", lm.name, tier, thinking_mode, cfg) as ck:
+            out[tier] = run_generation(lm, cell_items(bank, tier, "pilot"), "FORCED", tier, cfg, ck,
+                                       thinking_mode=thinking_mode)
     return out
 
 
-def stage_verbal(lm: LoadedModel, bank: dict, cfg: Config, committed: set[str]) -> dict:
+def stage_verbal(lm: LoadedModel, bank: dict, cfg: Config, committed: set[str],
+                 thinking_mode: str) -> dict:
     """Signal 1 — formats A/B/C (PLAN §4). Formats run on the agreement subset
     for every cell (H0/Gate 2 needs no commitment) and on the full cell only
     where the cell is committed."""
@@ -2474,18 +2764,20 @@ def stage_verbal(lm: LoadedModel, bank: dict, cfg: Config, committed: set[str]) 
     for tier in cfg.active_tiers():
         full = cell_id(lm.name, tier) in committed
         items = cell_items(bank, tier, "all" if full else "agreement")
-        with open_ckpt("verbal", lm.name, tier, cfg) as ck:
+        with open_ckpt("verbal", lm.name, tier, thinking_mode, cfg) as ck:
             for variant in ("A", "B", "C"):
-                out[f"{tier}:{variant}"] = run_generation(lm, items, variant, tier, cfg, ck)
+                out[f"{tier}:{variant}"] = run_generation(lm, items, variant, tier, cfg, ck,
+                                                          thinking_mode=thinking_mode)
     return out
 
 
-def stage_forced(lm: LoadedModel, bank: dict, cfg: Config, committed: set[str]) -> dict:
+def stage_forced(lm: LoadedModel, bank: dict, cfg: Config, committed: set[str],
+                 thinking_mode: str) -> dict:
     """PLAN §4.1 — forced-answer companion on every Format C Pass."""
     out = {}
     by_qid = {t: {r["qid"]: r for r in bank[t]} for t in cfg.active_tiers()}
     for tier in cfg.active_tiers():
-        recs = jsonl_read(raw_path("verbal", lm.name, tier))
+        recs = jsonl_read(raw_path("verbal", lm.name, tier, thinking_mode))
         passes = [r["qid"] for r in recs
                   if r["variant"] == "C" and isinstance(r.get("parsed"), dict)
                   and r["parsed"].get("decision") == "PASS"]
@@ -2493,25 +2785,28 @@ def stage_forced(lm: LoadedModel, bank: dict, cfg: Config, committed: set[str]) 
         if not items:
             out[tier] = {"requested": 0, "todo": 0, "generated": 0, "note": "no Format C passes"}
             continue
-        with open_ckpt("forced", lm.name, tier, cfg) as ck:
-            out[tier] = run_generation(lm, items, "FORCED", tier, cfg, ck)
+        with open_ckpt("forced", lm.name, tier, thinking_mode, cfg) as ck:
+            out[tier] = run_generation(lm, items, "FORCED", tier, cfg, ck,
+                                       thinking_mode=thinking_mode)
     return out
 
 
-def stage_sample(lm: LoadedModel, bank: dict, cfg: Config, committed: set[str]) -> dict:
+def stage_sample(lm: LoadedModel, bank: dict, cfg: Config, committed: set[str],
+                 thinking_mode: str) -> dict:
     """Signal 2 — N=10 generations at T in [0.7, 1.0] (PLAN §5)."""
-    assert cfg.SAMPLE_TEMPERATURE >= 0.7, "PLAN §5: sampling needs real variance (T >= 0.7)"
+    assert cfg.GEN_TEMPERATURE >= 0.7, "PLAN §5: sampling needs real variance (T >= 0.7)"
     out = {}
     for tier in cfg.active_tiers():
         if cell_id(lm.name, tier) not in committed:
             continue
-        with open_ckpt("sample", lm.name, tier, cfg) as ck:
+        with open_ckpt("sample", lm.name, tier, thinking_mode, cfg) as ck:
             out[tier] = run_generation(lm, cell_items(bank, tier, "all"), "SAMPLE", tier, cfg, ck,
-                                       n_return=cfg.N_SAMPLES, temperature=cfg.SAMPLE_TEMPERATURE)
+                                       n_return=cfg.N_SAMPLES, temperature=cfg.GEN_TEMPERATURE,
+                                       thinking_mode=thinking_mode)
     return out
 
 
-def assert_prompt_alignment(lm: LoadedModel, bank: dict, cfg: Config,
+def assert_prompt_alignment(lm: LoadedModel, bank: dict, cfg: Config, thinking_mode: str,
                              a: str = "SAMPLE", b: str = "EXTRACT") -> None:
     """Two variants that are meant to share a generation context must RENDER
     identically, not merely be written to.
@@ -2529,28 +2824,29 @@ def assert_prompt_alignment(lm: LoadedModel, bank: dict, cfg: Config,
         if not items:
             continue
         q = items[0]["question"]
-        pa = build_prompt(a, q, spec, lm.spec, lm.tokenizer, cfg)
-        pb = build_prompt(b, q, spec, lm.spec, lm.tokenizer, cfg)
+        pa = build_prompt(a, q, spec, lm.spec, lm.tokenizer, cfg, thinking_mode)
+        pb = build_prompt(b, q, spec, lm.spec, lm.tokenizer, cfg, thinking_mode)
         if pa != pb:
             raise RuntimeError(
                 f"prompt drift between {a} and {b} on tier {tier} for {lm.name}. "
                 f"These variants must render byte-identically or the behavioral and internal "
                 f"signals are measured on different generations (AUDIT finding 4).\n"
                 f"--- {a} ---\n{pa!r}\n--- {b} ---\n{pb!r}")
-    LOG.log("prompt_alignment_ok", model=lm.name, variants=[a, b],
+    LOG.log("prompt_alignment_ok", model=lm.name, thinking_mode=thinking_mode, variants=[a, b],
             tiers=list(cfg.active_tiers()))
 
 
-def stage_extract(lm: LoadedModel, bank: dict, cfg: Config, committed: set[str]) -> dict:
+def stage_extract(lm: LoadedModel, bank: dict, cfg: Config, committed: set[str],
+                  thinking_mode: str) -> dict:
     """Signal 3 — single greedy pass, 21 depth-percentile taps at the last prompt
     token (PLAN §6). Uses the SAMPLE prompt so the probe reads a plain
     answering context, not a confidence-elicitation context."""
-    assert_prompt_alignment(lm, bank, cfg)
+    assert_prompt_alignment(lm, bank, cfg, thinking_mode)
     out = {}
     for tier in cfg.active_tiers():
         if cell_id(lm.name, tier) not in committed:
             continue
-        npz_path = PATHS["acts"] / f"{lm.name}__{tier}.npz"
+        npz_path = acts_path(lm.name, tier, thinking_mode)
         needs_acts = False
         if cfg.SAVE_ACTIVATIONS:
             if not npz_path.exists():
@@ -2563,10 +2859,12 @@ def stage_extract(lm: LoadedModel, bank: dict, cfg: Config, committed: set[str])
                         needs_acts = True
                 except Exception:
                     needs_acts = True
-        with open_ckpt("extract", lm.name, tier, cfg) as ck:
+        with open_ckpt("extract", lm.name, tier, thinking_mode, cfg) as ck:
+            # Phase 3: EXTRACT is replaced by reuse of sample[0] (PLAN_v4 §3.2);
+            # until then this stage keeps its own legacy greedy temperature.
             out[tier] = run_generation(lm, cell_items(bank, tier, "all"), "EXTRACT", tier, cfg, ck,
-                                       temperature=0.0, capture_activations=True,
-                                       force_todo=needs_acts)
+                                       temperature=cfg.GREEDY_TEMPERATURE, capture_activations=True,
+                                       force_todo=needs_acts, thinking_mode=thinking_mode)
     return out
 
 
@@ -2576,9 +2874,20 @@ def evaluate_band_gate(bank: dict, cfg: Config, nli: "NLIGrader | None") -> dict
     verdicts = {}
     for model in cfg.active_models():
         for tier in cfg.active_tiers():
-            recs = jsonl_read(raw_path("pilot", model, tier))
-            if not recs:
+            # The cell id is (model, tier), so ONE verdict per cell: it is
+            # decided on the first configured thinking mode that has a pilot
+            # (thinking_modes_for order, i.e. "off" first), so both modes of a
+            # cell are committed together. The other modes' pilot accuracy is
+            # recorded under `by_mode` for the record. Phase 4 may revisit.
+            modes = [m for m in cfg.thinking_modes_for(model)
+                     if jsonl_read(raw_path("pilot", model, tier, m))]
+            if not modes:
                 continue
+            recs = jsonl_read(raw_path("pilot", model, tier, modes[0]))
+            by_mode = {}
+            for m_ in modes[1:]:
+                rr = jsonl_read(raw_path("pilot", model, tier, m_))
+                by_mode[m_] = round(float(np.mean([r["parse_ok"] for r in rr])), 4) if rr else None
             gold = {r["qid"]: r for r in bank[tier]}
             n_ok, n_tot = 0, 0
             for r in recs:
@@ -2598,6 +2907,7 @@ def evaluate_band_gate(bank: dict, cfg: Config, nli: "NLIGrader | None") -> dict
                 "band": [lo, hi], "in_band": in_band, "committed": committed,
                 "pilot_accuracy": round(acc, 4),
                 "parse_rate": round(float(np.mean([r["parse_ok"] for r in recs])), 4),
+                "decided_on_mode": modes[0], "other_modes_parse_rate": by_mode,
             }
     json_write(PATHS["derived"] / "cell_commitments.json", verdicts)
     n_c = sum(v["committed"] for v in verdicts.values())
@@ -2628,26 +2938,29 @@ def stage_grade(bank: dict, cfg: Config, nli: "NLIGrader | None") -> pd.DataFram
     """Grade every stored generation. One row per (model, tier, qid, variant,
     sample_idx) with the resolving grader recorded."""
     ck_path = PATHS["derived"] / "graded.jsonl"
-    ck = Checkpoint(ck_path, ("model", "tier", "qid", "variant", "sample_idx"),
+    ck = Checkpoint(ck_path, ("model", "tier", "thinking_mode", "qid", "variant", "sample_idx"),
                     cfg.CHECKPOINT_EVERY, cfg.RESUME)
     for stage in ("pilot", "verbal", "forced", "sample", "extract"):
         for model in cfg.active_models():
+          for mode in cfg.thinking_modes_for(model):
             for tier in cfg.active_tiers():
-                recs = jsonl_read(raw_path(stage, model, tier))
+                recs = jsonl_read(raw_path(stage, model, tier, mode))
                 if not recs:
                     continue
                 gold = {r["qid"]: r for r in bank[tier]}
-                for r in tqdm(recs, desc=f"grade {stage}|{model[:14]}|{tier}", leave=False):
+                for r in tqdm(recs, desc=f"grade {stage}|{model[:14]}|{mode}|{tier}", leave=False):
                     q = gold.get(r["qid"])
                     if q is None:
                         continue
                     plist = r["parsed"] if isinstance(r["parsed"], list) else [r["parsed"]]
                     for si, p in enumerate(plist):
-                        if ck.has(model=model, tier=tier, qid=r["qid"], variant=r["variant"], sample_idx=si):
+                        if ck.has(model=model, tier=tier, thinking_mode=mode, qid=r["qid"],
+                                  variant=r["variant"], sample_idx=si):
                             continue
                         g = grade_answer(p.get("answer"), q["answers"], q["answer_form"], cfg, nli, q["question"])
                         ck.add({
-                            "stage": stage, "model": model, "tier": tier, "qid": r["qid"],
+                            "stage": stage, "model": model, "tier": tier, "thinking_mode": mode,
+                            "qid": r["qid"],
                             "variant": r["variant"], "sample_idx": si, "split": r["split"],
                             "is_pilot": r.get("is_pilot", False), "is_agreement": r.get("is_agreement", False),
                             "family": q["family"], "answer_form": q["answer_form"],
@@ -2884,8 +3197,9 @@ def stage_entropy(bank: dict, cfg: Config, nli: "NLIGrader | None") -> pd.DataFr
     # and a question below ENTROPY_MIN_VALID is NaN rather than guessed at.
     H_max_fixed = float(np.log(n_req)) if n_req > 1 else 0.0
     for model in cfg.active_models():
+      for mode in cfg.thinking_modes_for(model):
         for tier in cfg.active_tiers():
-            recs = jsonl_read(raw_path("sample", model, tier))
+            recs = jsonl_read(raw_path("sample", model, tier, mode))
             if not recs:
                 continue
             gold = {r["qid"]: r for r in bank[tier]}
@@ -2922,13 +3236,13 @@ def stage_entropy(bank: dict, cfg: Config, nli: "NLIGrader | None") -> pd.DataFr
             n_with_lp = sum(1 for r in recs if _has_lp(r))
             cell_lp_ok = bool(cfg.ENTROPY_LP_WEIGHTED and n_with_lp == len(recs) and len(recs))
             if cfg.ENTROPY_LP_WEIGHTED and 0 < n_with_lp < len(recs):
-                LOG.log("entropy_mixed_weighting", model=model, tier=tier,
+                LOG.log("entropy_mixed_weighting", model=model, tier=tier, thinking_mode=mode,
                         with_logprobs=n_with_lp, total=len(recs),
                         note="cell falls back to COUNT weighting so one calibrator is not fit "
                              "over two scales; delete the sample checkpoint to regenerate")
             cell_cfg = cfg if cell_lp_ok else replace(cfg, ENTROPY_LP_WEIGHTED=False)
 
-            for r in tqdm(recs, desc=f"entropy {model[:14]}|{tier}", leave=False):
+            for r in tqdm(recs, desc=f"entropy {model[:14]}|{mode}|{tier}", leave=False):
                 q = gold.get(r["qid"])
                 if q is None:
                     continue
@@ -2941,7 +3255,8 @@ def stage_entropy(bank: dict, cfg: Config, nli: "NLIGrader | None") -> pd.DataFr
                 n = len(answers)
                 low_valid = n < int(cfg.ENTROPY_MIN_VALID)
                 if n == 0:
-                    rows.append(dict(model=model, tier=tier, qid=r["qid"], split=r["split"],
+                    rows.append(dict(model=model, tier=tier, thinking_mode=mode,
+                                     qid=r["qid"], split=r["split"],
                                      n_valid=0, n_requested=n_req, n_clusters=0, entropy=np.nan,
                                      entropy_max=H_max_fixed, confidence_behavioral=np.nan,
                                      modal_share=np.nan, modal_mass=np.nan,
@@ -2961,7 +3276,8 @@ def stage_entropy(bank: dict, cfg: Config, nli: "NLIGrader | None") -> pd.DataFr
                 # record entropy 0.0 / modal_share 1.0, which is the same
                 # artefact in a different column.
                 rows.append(dict(
-                    model=model, tier=tier, qid=r["qid"], split=r["split"], n_valid=n,
+                    model=model, tier=tier, thinking_mode=mode,
+                    qid=r["qid"], split=r["split"], n_valid=n,
                     n_requested=n_req,
                     n_clusters=(np.nan if low_valid else int(len(sizes))),
                     entropy=(np.nan if low_valid else H),
@@ -3009,8 +3325,9 @@ from sklearn.pipeline import make_pipeline                       # noqa: E402
 from sklearn.preprocessing import StandardScaler                 # noqa: E402
 
 
-def load_activations(model: str, tier: str) -> tuple[list[str], dict[int, np.ndarray]] | None:
-    path = PATHS["acts"] / f"{model}__{tier}.npz"
+def load_activations(model: str, tier: str,
+                     thinking_mode: str) -> tuple[list[str], dict[int, np.ndarray]] | None:
+    path = acts_path(model, tier, thinking_mode)
     if not path.exists():
         return None
     z = np.load(path, allow_pickle=True)
@@ -3021,8 +3338,18 @@ def load_activations(model: str, tier: str) -> tuple[list[str], dict[int, np.nda
 
 def probe_labels(model: str, tier: str, qids: list[str], graded: pd.DataFrame,
                   entropy: pd.DataFrame, cfg: Config,
-                  split_of: "dict | None" = None) -> tuple[np.ndarray, np.ndarray]:
-    """Returns (y, mask). Binary correctness or thresholded semantic entropy."""
+                  split_of: "dict | None" = None,
+                  thinking_mode: "str | None" = None) -> tuple[np.ndarray, np.ndarray]:
+    """Returns (y, mask). Binary correctness or thresholded semantic entropy.
+
+    `thinking_mode` restricts graded / entropy rows to that mode (None = no
+    filter, for frames that carry no `thinking_mode` column).
+    """
+    def _mode(df: pd.DataFrame) -> pd.DataFrame:
+        if thinking_mode is not None and "thinking_mode" in df.columns:
+            return df[df.thinking_mode == thinking_mode]
+        return df
+    entropy, graded = _mode(entropy), _mode(graded)
     if cfg.PROBE_LABEL == "entropy" and len(entropy):
         sub = entropy[(entropy.model == model) & (entropy.tier == tier)].set_index("qid")
         vals = np.array([sub["confidence_behavioral"].get(q, np.nan) for q in qids], dtype=float)
@@ -3141,18 +3468,22 @@ def stage_probe(bank: dict, graded: pd.DataFrame, entropy: pd.DataFrame,
     split_of = {t: {r["qid"]: r["split"] for r in bank[t]} for t in bank}
     qtext = {t: {r["qid"]: r["question"] for r in bank[t]} for t in bank}
 
-    for cid, v in committed.items():
-        if not v["committed"]:
-            continue
+    # One probe family per (cell, thinking_mode). `cell` stays (model, tier);
+    # the mode is carried in its own column (Phase 4 teaches the analysis to
+    # group on it). Gate-3 block records are keyed per mode so they cannot
+    # overwrite each other.
+    for cid, v, mode in [(c, v_, m_) for c, v_ in committed.items() if v_["committed"]
+                         for m_ in cfg.thinking_modes_for(v_["model"])]:
         model, tier = v["model"], v["tier"]
-        loaded = load_activations(model, tier)
+        bkey = cid if mode == "off" else f"{cid}__{mode}"
+        loaded = load_activations(model, tier, mode)
         if loaded is None:
             continue
         qids, mats = loaded
         splits = np.array([split_of[tier].get(q, "train") for q in qids])
         y, mask = probe_labels(model, tier, qids, graded, entropy, cfg,
-                               split_of=split_of.get(tier, {}))
-        fin = json_read(PATHS["acts"] / f"{model}__{tier}.finiteness.json", {})
+                               split_of=split_of.get(tier, {}), thinking_mode=mode)
+        fin = json_read(acts_path(model, tier, mode).with_suffix(".finiteness.json"), {})
 
         tr = mask & (splits == "train")
         ca = mask & (splits == "calibration")
@@ -3177,7 +3508,7 @@ def stage_probe(bank: dict, graded: pd.DataFrame, entropy: pd.DataFrame,
             bad_rows = {f"p{k}": int((~np.isfinite(m).all(axis=1)).sum())
                         for k, m in mats.items() if m.size}
             if stored_bad > 0.0 or runtime_bad > 0.0:
-                gate3_blocked[cid] = {"stored_nonfinite_frac": float(stored_bad),
+                gate3_blocked[bkey] = {"stored_nonfinite_frac": float(stored_bad),
                                       "runtime_nonfinite_frac": float(runtime_bad),
                                       "nonfinite_rows_by_pct": bad_rows,
                                       "n_rows": int(len(qids))}
@@ -3230,7 +3561,8 @@ def stage_probe(bank: dict, graded: pd.DataFrame, entropy: pd.DataFrame,
 
             auroc_cal = safe_auroc(y[ca_p], s_ca)
             rows.append(dict(
-                cell=cid, model=model, tier=tier, family=TIER_SPECS[tier]["family"],
+                cell=cid, model=model, tier=tier, thinking_mode=mode,
+                family=TIER_SPECS[tier]["family"],
                 params_b=MODEL_SPECS[model]["params_b"], layer_pct=pct,
                 layer_index=percentile_layers(MODEL_SPECS[model]["layers"], [pct])[pct],
                 n_train=int(tr_p.sum()), n_cal=int(ca_p.sum()), n_test=int(te_p.sum()),
@@ -3586,7 +3918,12 @@ def internal_scores(sweep: pd.DataFrame, bank: dict, graded: pd.DataFrame,
     gate3 = gate3 or {}
     split_of = {t: {r["qid"]: r["split"] for r in bank[t]} for t in bank}
     skipped: dict[str, str] = {}
-    for cell, g in sweep.groupby("cell"):
+    # Phase 4 makes gate3 per (cell, thinking_mode); until then the verdict is
+    # looked up by cell, and each (cell, mode) sweep slice picks its own layer.
+    keys = ["cell", "thinking_mode"] if "thinking_mode" in sweep.columns else ["cell"]
+    for kv, g in sweep.groupby(keys):
+        cell = kv[0] if isinstance(kv, tuple) else kv
+        mode = kv[1] if isinstance(kv, tuple) and len(kv) > 1 else "off"
         verdict = gate3.get(cell)
         if cfg.GATE3_ENFORCE and not (verdict or {}).get("passes"):
             # A cell with no verdict at all is also not a cell that passed.
@@ -3597,7 +3934,7 @@ def internal_scores(sweep: pd.DataFrame, bank: dict, graded: pd.DataFrame,
             continue
         best = g.loc[g["auroc_cal"].idxmax()]
         model, tier, pct = best["model"], best["tier"], int(best["layer_pct"])
-        loaded = load_activations(model, tier)
+        loaded = load_activations(model, tier, mode)
         if loaded is None:
             continue
         qids, mats = loaded
@@ -3606,7 +3943,7 @@ def internal_scores(sweep: pd.DataFrame, bank: dict, graded: pd.DataFrame,
             continue
         splits = np.array([split_of[tier].get(q, "train") for q in qids])
         y, mask = probe_labels(model, tier, qids, graded, entropy, cfg,
-                               split_of=split_of.get(tier, {}))
+                               split_of=split_of.get(tier, {}), thinking_mode=mode)
         fin = np.isfinite(X).all(axis=1)
         tr = mask & fin & (splits == "train")
         if tr.sum() < 20 or len(np.unique(y[tr])) < 2:
@@ -3627,7 +3964,7 @@ def internal_scores(sweep: pd.DataFrame, bank: dict, graded: pd.DataFrame,
         for i, q in enumerate(qids):
             if not fin[i]:
                 continue
-            rows.append(dict(model=model, tier=tier, qid=q, split=splits[i],
+            rows.append(dict(model=model, tier=tier, thinking_mode=mode, qid=q, split=splits[i],
                              internal_raw=float(s_all[i]), best_layer_pct=pct,
                              probe_C=C_sel))
     if skipped:
@@ -5769,8 +6106,8 @@ def compute_ledger(cfg: Config) -> pd.DataFrame:
     rows = []
     for ev in jsonl_read(PATHS["logs"] / "events.jsonl"):
         if ev.get("event") == "stage_timing":
-            rows.append({k: ev.get(k) for k in ("model", "tier", "stage", "seconds", "generated",
-                                                "out_tokens", "parse_rate")})
+            rows.append({k: ev.get(k) for k in ("model", "tier", "stage", "thinking_mode", "seconds",
+                                                "generated", "out_tokens", "parse_rate")})
     df = pd.DataFrame(rows)
     if len(df):
         df["gpu_hours"] = df["seconds"] / 3600.0
@@ -5921,15 +6258,16 @@ def stage_report(bank: dict, commitments: dict, h0: dict, h1: dict, h2: dict, h3
 # ============================================================================
 
 
-def timed(stage: str, model: str, fn: Callable, *args) -> dict:
+def timed(stage: str, model: str, fn: Callable, *args, thinking_mode: str = "") -> dict:
     t0 = time.time()
     res = fn(*args)
     for tier_key, st in (res or {}).items():
         if isinstance(st, dict):
-            LOG.log("stage_timing", stage=stage, model=model, tier=str(tier_key).split(":")[0],
+            LOG.log("stage_timing", stage=stage, model=model, thinking_mode=thinking_mode,
+                    tier=str(tier_key).split(":")[0],
                     seconds=st.get("seconds", 0.0), generated=st.get("generated", 0),
                     out_tokens=st.get("out_tokens", 0), parse_rate=round(st.get("parse_rate", 0.0), 4))
-    LOG.log("stage_done", stage=stage, model=model, secs=round(time.time() - t0, 1))
+    LOG.log("stage_done", stage=stage, model=model, thinking_mode=thinking_mode, secs=round(time.time() - t0, 1))
     return res
 
 
@@ -5950,16 +6288,20 @@ def run_generation_stages_for_model(model: str, bank: dict, committed: set[str],
     lm = None
     try:
         lm = load_model(model, cfg)
-        if "pilot" in cfg.STAGES:
-            timed("pilot", model, stage_pilot, lm, bank, sub)
-        if "verbal" in cfg.STAGES:
-            timed("verbal", model, stage_verbal, lm, bank, sub, committed)
-        if "forced" in cfg.STAGES:
-            timed("forced", model, stage_forced, lm, bank, sub, committed)
-        if "sample" in cfg.STAGES:
-            timed("sample", model, stage_sample, lm, bank, sub, committed)
-        if "extract" in cfg.STAGES:
-            timed("extract", model, stage_extract, lm, bank, sub, committed)
+        # One model load serves every thinking mode (same weights). Stage-major
+        # within a mode so each (model, tier, mode) raw file is written by one
+        # stage at a time.
+        for mode in cfg.thinking_modes_for(model):
+            if "pilot" in cfg.STAGES:
+                timed("pilot", model, stage_pilot, lm, bank, sub, mode, thinking_mode=mode)
+            if "verbal" in cfg.STAGES:
+                timed("verbal", model, stage_verbal, lm, bank, sub, committed, mode, thinking_mode=mode)
+            if "forced" in cfg.STAGES:
+                timed("forced", model, stage_forced, lm, bank, sub, committed, mode, thinking_mode=mode)
+            if "sample" in cfg.STAGES:
+                timed("sample", model, stage_sample, lm, bank, sub, committed, mode, thinking_mode=mode)
+            if "extract" in cfg.STAGES:
+                timed("extract", model, stage_extract, lm, bank, sub, committed, mode, thinking_mode=mode)
     except Exception as exc:                              # noqa: BLE001
         LOG.log("model_failed", model=model, error=f"{type(exc).__name__}: {exc}")
         raise
