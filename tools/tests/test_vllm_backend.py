@@ -49,7 +49,7 @@ NS["LOG"] = _Log()
 RANGES = [(line_of("# CELL 2 "), line_of("# CELL 4 ")), (line_of("# CELL 6 "), line_of("# CELL 8 "))]
 WANT = {"Checkpoint", "jsonl_read", "jsonl_append", "stage_grade", "raw_path", "cell_id",
         "VLLMModel", "assert_no_vllm_engine", "resolve_token_ids", "build_vllm_engine",
-        "load_vllm_model", "load_model", "_VLLM_ENGINE_CREATED", "close_token_id", "stop_ids_for",
+        "load_vllm_model", "load_model", "_VLLM_ENGINE_CREATED", "close_token_id", "open_token_id", "stop_ids_for",
         "prompt_token_ids", "visible_answer_span", "mean_visible_logprob", "call2_seed",
         "forcing_suffix_ids", "vllm_generate", "item_seed", "batch_seed", "decode_generation",
         "count_thinking_tokens", "run_generation", "sequence_logprobs", "_stop_token_ids",
@@ -424,8 +424,8 @@ with tempfile.TemporaryDirectory() as td:
     gp.write_text("".join(l for l in gp.read_text().splitlines(True) if '"variant": "EXTRACT"' not in l))
     df3 = NS["stage_grade"](bank, cfgG, None)
     check("a graded SAMPLE row without its EXTRACT twin gets it on resume", len(df3[df3.variant == "EXTRACT"]) == 1)
-check("stage_extract no longer generates", "run_generation(lm, cell_items(bank, tier, \"all\"), \"EXTRACT\""
-      not in SRC and "extract_stub" in SRC)
+check("stage_extract no longer generates (Phase 3b: it prefills sample[0])", "run_generation(lm, cell_items(bank, tier, \"all\"), \"EXTRACT\""
+      not in SRC and "def tap_positions" in SRC and "extract_stub" not in SRC)
 
 # ------------------------------------------------ 7. config handoff + processes
 print("7. CONFIDENCE_CFG_JSON, CLI overrides, process separation")

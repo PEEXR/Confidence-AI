@@ -249,7 +249,8 @@ print("ok  5. registry (10 keys, layers/hidden, tokens), Config knobs, thinking_
 # ---- 6. paths + seeds -----------------------------------------------------------------
 assert NS["raw_path"]("sample", "m", "R1", "on") == Path("/x/raw/sample/m/on/R1.jsonl")
 assert NS["raw_path"]("sample", "m", "R1", "off") != NS["raw_path"]("sample", "m", "R1", "on")
-assert NS["acts_path"]("m", "R1", "on") == Path("/x/acts/m__R1__on.npz")
+assert NS["acts_path"]("m", "R1", "on") == Path("/x/acts/m__R1__on__pre_think.npz")   # Phase 3b: per-tap shards
+assert NS["acts_path"]("m", "R1", "on", "post_think") == Path("/x/acts/m__R1__on__post_think.npz")
 s1 = NS["item_seed"](cfg, "q1", "SAMPLE", "on")
 assert s1 == NS["item_seed"](cfg, "q1", "SAMPLE", "on") and 0 <= s1 < 2**31
 assert len({NS["item_seed"](cfg, "q1", "SAMPLE", "on"), NS["item_seed"](cfg, "q1", "SAMPLE", "off"),

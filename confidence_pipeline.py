@@ -357,6 +357,12 @@ FAMILY_EOT_STRINGS: dict[str, tuple[str, ...]] = {
     "qwen3.5_hybrid": ("<|im_end|>", "<|endoftext|>"),
     "gemma4_swa_global": ("<turn|>", "<eos>", "<pad>"),
 }
+# The token that opens a turn (its header). `tap_positions` only accepts a reasoning
+# open token that follows the LAST one of these as the pre_think anchor.
+FAMILY_TURN_START_STRINGS: dict[str, str] = {
+    "qwen3.5_hybrid": "<|im_start|>",
+    "gemma4_swa_global": "<|turn>",
+}
 
 # %%
 # ============================================================================
@@ -515,7 +521,21 @@ class Config:
     # comparison" races one unsupervised signal against two supervised ones
     # (AUDIT finding 4). "correct" remains available as a documented
     # supervised reference mode — it is no longer the default.
-    PROBE_LABEL: str = "entropy"        # entropy | correct  (PLAN §6·5)
+    PROBE_LABEL: str = "entropy"        # LEGACY single label (entropy | correct); only used when PROBE_LABELS is empty
+    # PLAN_v4 §5.2: labels per tap; the FIRST is the primary (drives H4 onsets,
+    # Gate 3 and internal_scores), the rest are secondary `probe_sweep` rows.
+    # entropy | sample_majority_correct | trace_correct
+    PROBE_LABELS: dict = field(default_factory=lambda: {
+        "pre_think": ("entropy", "sample_majority_correct"),
+        "post_think": ("trace_correct", "entropy"),
+    })
+    # PLAN_v4 §5.3 class-balance guard: min(n_pos, n_neg) per split, else the cell is skipped + listed.
+    PROBE_MIN_CLASS_TRAIN: int = 10
+    PROBE_MIN_CLASS_EVAL: int = 5       # calibration and test
+    # PLAN_v4 §5.1: HF prefill extraction. Sequences longer than EXTRACT_MAX_LEN RAISE
+    # (never truncated: right truncation would drop the close token).
+    EXTRACT_MAX_LEN: int = 8192
+    EXTRACT_BATCH_TOKENS: int = 16384   # padded tokens per prefill batch (rows x longest row)
     PROBE_C_GRID: tuple[float, ...] = (0.01, 0.1, 1.0, 10.0)
     PROBE_C_SELECT: bool = True         # pick C on the calibration split, never hardcode
     PROBE_MAX_ITER: int = 2000
@@ -644,8 +664,14 @@ def cfg_from_json(payload: str) -> Config:
     unknown = sorted(set(raw) - set(asdict(base)))
     if unknown:
         raise ValueError(f"CONFIDENCE_CFG_JSON carries unknown Config fields: {unknown}")
-    return Config(**{k: (_tup(v) if isinstance(getattr(base, k), tuple) else v)
-                     for k, v in raw.items()})
+    def _restore(k, v):
+        d = getattr(base, k)
+        if isinstance(d, tuple):
+            return _tup(v)
+        if isinstance(d, dict) and isinstance(v, dict):      # e.g. PROBE_LABELS: {tap: (label, ...)}
+            return {kk: _tup(vv) for kk, vv in v.items()}
+        return v
+    return Config(**{k: _restore(k, v) for k, v in raw.items()})
 
 
 def _in_ipython() -> bool:
@@ -2132,6 +2158,10 @@ def resolve_token_ids(tokenizer, spec: dict) -> dict:
     out = dict(spec)
     out["reasoning_close_token_id"] = close_token_id(tokenizer, spec) if spec.get("reasoning_close_token") else None
     out["eot_ids"] = sorted(stop_ids_for(tokenizer, spec))
+    out["reasoning_open_token_id"] = open_token_id(tokenizer, spec)
+    ts = FAMILY_TURN_START_STRINGS.get(spec.get("arch_family"))
+    tid = tokenizer.convert_tokens_to_ids(ts) if ts else None
+    out["turn_start_id"] = int(tid) if isinstance(tid, int) and tid != getattr(tokenizer, "unk_token_id", None)         and tid >= 0 else None
     return out
 
 
@@ -2269,8 +2299,9 @@ def plan_model_batches(models: list[str], cfg: Config) -> list[list[str]]:
 
 # %%
 # ============================================================================
-# CELL 10 — activation extraction via forward hooks (PLAN §6)
-# Five percentile layers, last prompt token, single greedy pass, float32.
+# CELL 10 — activation extraction via forward hooks (PLAN §6, PLAN_v4 §5.1)
+# All CFG.PERCENTILES at the tapped token positions (pre_think / post_think), one
+# right-padded prefill pass through the text decoder only, float32.
 # `output_hidden_states=True` is deliberately NOT used (blows the output cap).
 # ============================================================================
 
@@ -2280,37 +2311,61 @@ def percentile_layers(n_layers: int, percentiles: Sequence[int]) -> dict[int, in
     return {p: int(round(p / 100.0 * n_layers)) for p in percentiles}
 
 
-def _transformer_base(model: Any) -> Any:
-    """The decoder stack itself — the module that owns `embed_tokens` and
-    `layers` — with no LM head attached.
+def _transformer_base(model: Any, spec: "dict | None" = None) -> Any:
+    """The text decoder stack itself - the module that owns `embed_tokens` and
+    `layers` - with no LM head and no vision tower attached.
 
     PLAN §6 taps depth percentiles of the *prompt* representation, so the
     prefill pass must run the body alone: the logits head is dead weight here
     and, on a 7B model at batch 32, materialising a [32, seq, 152k] logit
     tensor is the difference between fitting in VRAM and not.
 
-    Raises rather than guessing. A silent fallback to `.model` on an
-    architecture that nests its stack elsewhere would tap whatever module
-    happened to answer to `.layers`, and every downstream AUROC would be
-    measuring the wrong thing without a single warning — which is precisely
-    the failure this rewrite exists to correct.
+    All ten study checkpoints are vision-language repos
+    (`Qwen3_5ForConditionalGeneration`, `Gemma4ForConditionalGeneration`,
+    `Gemma4UnifiedForConditionalGeneration`): the decoder is
+    `model.model.language_model` (verified in transformers 5.15.1 modeling
+    files), a sibling of the vision tower and of `lm_head`. Calling that module
+    directly never touches either. `spec["decoder_attr"]` (a dotted path) wins
+    when given; otherwise a short list of known layouts is tried.
+
+    Raises rather than guessing. A silent fallback on an architecture that
+    nests its stack elsewhere would tap whatever module happened to answer to
+    `.layers`, and every downstream AUROC would be measuring the wrong thing
+    without a single warning - which is precisely the failure this rewrite
+    exists to correct.
     """
+    def _has_stack(m: Any) -> bool:
+        return m is not None and hasattr(m, "layers") and hasattr(m, "embed_tokens")
+
+    attr = (spec or {}).get("decoder_attr")
+    if attr:
+        cand = model
+        for part in str(attr).split("."):
+            cand = getattr(cand, part, None)
+            if cand is None:
+                break
+        if _has_stack(cand):
+            return cand
+        raise RuntimeError(
+            f"ActivationTap: decoder_attr {attr!r} does not lead to a module with `embed_tokens` and "
+            f"`layers` on {type(model).__name__}. Refusing to tap blind - fix MODEL_SPECS['decoder_attr'].")
     seen = []
-    for attr in ("model", "transformer", "gpt_neox", "base_model", "decoder"):
-        cand = getattr(model, attr, None)
+    for name in ("model", "transformer", "gpt_neox", "base_model", "decoder"):
+        cand = getattr(model, name, None)
         if cand is None:
             continue
-        seen.append(attr)
-        if hasattr(cand, "layers") and hasattr(cand, "embed_tokens"):
+        seen.append(name)
+        if _has_stack(cand):
             return cand
-        inner = getattr(cand, "model", None)          # PEFT / wrapper double-nesting
-        if inner is not None and hasattr(inner, "layers") and hasattr(inner, "embed_tokens"):
-            return inner
+        for inner_name in ("language_model", "model"):    # VLM wrapper / PEFT double-nesting
+            inner = getattr(cand, inner_name, None)
+            if _has_stack(inner):
+                return inner
     raise RuntimeError(
         f"ActivationTap: cannot locate the transformer body on "
         f"{type(model).__name__} (checked {seen or 'no known attributes'}). "
         f"The tap requires a module exposing both `embed_tokens` and `layers`. "
-        f"Refusing to tap blind — add this architecture to `_transformer_base`."
+        f"Refusing to tap blind - add this architecture to `_transformer_base`."
     )
 
 
@@ -2345,8 +2400,9 @@ class ActivationTap:
         self.buffer: dict[int, torch.Tensor] = {}
         self._handles: list[Any] = []
         self._index: "torch.Tensor | None" = None
+        self._positions: "torch.Tensor | None" = None      # [batch, n_positions]; None = last prompt token
         self.frozen: bool = True                   # nothing is captured until prefill opens it
-        base = _transformer_base(lm.model)
+        base = _transformer_base(lm.model, getattr(lm, "spec", None))
         n_blocks = len(base.layers)
         # Both directions. An OVER-count raises on the index; an UNDER-count
         # would not, and would silently shift every percentile — p100 would tap
@@ -2384,7 +2440,10 @@ class ActivationTap:
             if self.frozen:
                 return
             h = out[0] if isinstance(out, tuple) else out
-            if self._index is None:
+            if self._positions is not None:
+                pos = self._positions.to(h.device)                       # [B, P]
+                sel = h[torch.arange(h.shape[0], device=h.device).unsqueeze(1), pos, :]   # [B, P, H]
+            elif self._index is None:
                 sel = h[:, -1, :]
             else:
                 idx = self._index.to(h.device)
@@ -2392,8 +2451,20 @@ class ActivationTap:
             self.buffer[pct] = sel.detach().to(torch.float32).cpu()
         return hook
 
-    def arm(self, attention_mask: "torch.Tensor") -> None:
-        """Open the tap for one prefill pass over this batch."""
+    def arm(self, attention_mask: "torch.Tensor", positions: "torch.Tensor | None" = None) -> None:
+        """Open the tap for one prefill pass over this batch. `positions` ([batch,
+        n_positions], unpadded coordinates = indices into the padded tensor,
+        which is why RIGHT padding is required for them) captures those tokens instead of the last prompt token and
+        makes every captured array [batch, n_positions, hidden]."""
+        if positions is not None:
+            positions = positions.long()
+            lens = attention_mask.long().sum(-1)
+            if positions.shape[0] != attention_mask.shape[0] or bool((positions < 0).any())                     or bool((positions >= lens.unsqueeze(1)).any()):
+                raise RuntimeError("ActivationTap.arm: a position falls outside its row's real tokens")
+            if bool((attention_mask.long().cumsum(-1).argmax(-1) + 1 != lens).any()):
+                raise RuntimeError("ActivationTap.arm: explicit positions are unpadded "
+                                   "coordinates and need RIGHT padding (mask = ones then zeros)")
+        self._positions = positions
         self._index = last_prompt_index(attention_mask)
         self.buffer = {}
         self.frozen = False
@@ -2420,12 +2491,16 @@ class ActivationTap:
 
 
 @torch.no_grad()
-def prefill_capture(lm: LoadedModel, enc: dict, tap: ActivationTap) -> dict[int, np.ndarray]:
+def prefill_capture(lm: LoadedModel, enc: dict, tap: ActivationTap,
+                    positions: "torch.Tensor | None" = None) -> dict[int, np.ndarray]:
     """One forward pass over the prompt through the transformer body, with the
-    tap armed. Returns last-prompt-token activations and leaves the tap FROZEN,
-    so the `generate()` call that follows cannot overwrite them."""
-    body = _transformer_base(lm.model)
-    tap.arm(enc["attention_mask"])
+    tap armed. Returns last-prompt-token activations ([batch, hidden] per
+    percentile) - or, given `positions` [batch, n_positions], the hidden state at
+    exactly those tokens ([batch, n_positions, hidden]) - and leaves the tap
+    FROZEN, so a `generate()` call that follows cannot overwrite them. Neither
+    the LM head nor the vision tower runs: only the decoder stack is called."""
+    body = _transformer_base(lm.model, getattr(lm, "spec", None))
+    tap.arm(enc["attention_mask"], positions)
     try:
         body(input_ids=enc["input_ids"], attention_mask=enc["attention_mask"], use_cache=False)
     finally:
@@ -2458,10 +2533,167 @@ def finiteness_stats(arr: np.ndarray) -> dict:
     }
 
 
+# ---------------------------------------------------------------------------
+# PLAN_v4 §5.1 - dual-tap positions, layer types, one-pass multi-position prefill
+# ---------------------------------------------------------------------------
+TAPS: tuple[str, ...] = ("pre_think", "post_think")
+
+# HF `layer_types` -> the study's names. The block at percentile index i is
+# `layers[i-1]`; index 0 is the embedding output.
+LAYER_TYPE_NAMES: dict[str, dict[str, str]] = {
+    "qwen3.5_hybrid": {"linear_attention": "linear", "full_attention": "full"},
+    "gemma4_swa_global": {"sliding_attention": "sliding", "full_attention": "global"},
+}
+
+
+def model_layer_types(model: Any) -> "list[str] | None":
+    """The text decoder's per-block `layer_types` from the model config (VLM configs
+    nest it under `text_config`)."""
+    cfg = getattr(model, "config", None)
+    if cfg is None:
+        return None
+    tc = cfg.get_text_config() if hasattr(cfg, "get_text_config") else getattr(cfg, "text_config", cfg)
+    lt = getattr(tc, "layer_types", None)
+    return [str(x) for x in lt] if lt else None
+
+
+def percentile_layer_types(spec: dict, hf_layer_types: "Sequence[str] | None",
+                           percentiles: Sequence[int]) -> dict[int, str]:
+    """percentile -> `embedding` | `linear` | `full` (Qwen) | `sliding` | `global` (Gemma)."""
+    names = LAYER_TYPE_NAMES.get(spec.get("arch_family"), {})
+    out: dict[int, str] = {}
+    for pct, idx in percentile_layers(spec["layers"], percentiles).items():
+        if idx == 0:
+            out[pct] = "embedding"
+            continue
+        raw = hf_layer_types[idx - 1] if hf_layer_types and idx - 1 < len(hf_layer_types) else None
+        out[pct] = names.get(raw, raw) if raw else "unknown"
+    return out
+
+
+def tap_positions(prompt_ids: Sequence[int], gen_ids0: Sequence[int], model_spec: dict,
+                  thinking_mode: str, open_id: "int | None", close_id: "int | None",
+                  unexpected_thought_block: bool = False) -> dict:
+    """Token indices of the two taps, in UNPADDED coordinates of
+    `prompt_ids + gen_ids0` (PLAN_v4 §5.1). Returns
+    dict(pre_think=int, post_think=int | None, seq_len=int); `seq_len` is how many
+    tokens must be prefilled (causal attention makes the rest irrelevant).
+
+    pre_think: if the reasoning OPEN id occurs in the prompt after the LAST turn
+      header (`model_spec["turn_start_id"]`), the index just before its last
+      occurrence; else the last prompt token. Qwen thinking on/off therefore
+      share one position on byte-identical prefixes (the newline after
+      `assistant`); Gemma on = last prompt token (no open token in the prompt),
+      Gemma off = the token before the prefilled `<|channel>`; PT = last prompt token.
+    post_think: on -> `len(prompt) +` index of the FIRST close id in `gen_ids0`
+      (a pipeline-inserted close on a forced row counts); no close -> None. Off ->
+      the LAST close id in the prompt (the prefilled empty block); None when the
+      row opened an unexpected block, or has none in the prompt. PT -> None.
+    """
+    p = [int(x) for x in prompt_ids]
+    g = [int(x) for x in gen_ids0]
+    n = len(p)
+    if n == 0:
+        raise ValueError("tap_positions: empty prompt")
+    pre = n - 1
+    if open_id is not None:
+        hdr = model_spec.get("turn_start_id")
+        last_hdr = max((i for i, t in enumerate(p) if t == hdr), default=-1) if hdr is not None else -1
+        occ = [i for i, t in enumerate(p) if t == open_id and i > last_hdr]
+        if occ:
+            if occ[-1] == 0:
+                raise ValueError("tap_positions: reasoning open token is the first prompt token")
+            pre = occ[-1] - 1
+    post: "int | None" = None
+    if close_id is not None:
+        if thinking_mode == "on":
+            if close_id in g:
+                post = n + g.index(close_id)
+        elif not unexpected_thought_block and close_id in p:
+            post = n - 1 - p[::-1].index(close_id)
+    seq_len = post + 1 if (post is not None and thinking_mode == "on") else n
+    return {"pre_think": int(pre), "post_think": post, "seq_len": int(seq_len)}
+
+
+def extract_taps(lm: Any, rows: list[dict], thinking_mode: str, cfg: Config,
+                 tap: "ActivationTap | None" = None) -> dict[str, dict]:
+    """One right-padded prefill pass per batch captures BOTH taps at every
+    percentile. `rows`: dicts with `qid`, `prompt_ids`, `gen_ids0` and optionally
+    `unexpected_thought_block`. Returns {qid: {"positions": tap_positions(...),
+    "pre_think": {pct: [H]}, "post_think": {pct: [H]} | None}} (float32 numpy).
+
+    No truncation anywhere: a sequence longer than `cfg.EXTRACT_MAX_LEN` raises
+    `RuntimeError` naming the qid and model, because right truncation would drop
+    the close token. Rows are batched by length under a padded-token budget.
+    """
+    spec = lm.spec
+    open_id, close_id = spec.get("reasoning_open_token_id"), spec.get("reasoning_close_token_id")
+    plan = []
+    for r in rows:
+        pos = tap_positions(r["prompt_ids"], r["gen_ids0"], spec, thinking_mode, open_id, close_id,
+                            bool(r.get("unexpected_thought_block", False)))
+        if pos["seq_len"] > cfg.EXTRACT_MAX_LEN:
+            raise RuntimeError(
+                f"extract: qid {r['qid']} ({lm.name}, thinking_mode={thinking_mode}) needs a prefill of "
+                f"{pos['seq_len']} tokens > EXTRACT_MAX_LEN={cfg.EXTRACT_MAX_LEN}. Not truncating (that "
+                f"would drop the close token): raise EXTRACT_MAX_LEN or lower MAX_THINKING_TOKENS.")
+        ids = list(r["prompt_ids"]) + list(r["gen_ids0"])
+        plan.append((r["qid"], ids[: pos["seq_len"]], pos))
+    plan.sort(key=lambda t: len(t[1]))
+    own_tap = tap is None
+    tap = tap or ActivationTap(lm, cfg.PERCENTILES)
+    pad_id = getattr(lm.tokenizer, "pad_token_id", None)
+    pad_id = int(pad_id) if isinstance(pad_id, int) else 0
+    out: dict[str, dict] = {}
+
+    def run(batch: list) -> None:
+        L = max(len(t[1]) for t in batch)
+        ids = torch.full((len(batch), L), pad_id, dtype=torch.long)
+        mask = torch.zeros((len(batch), L), dtype=torch.long)
+        posn = torch.zeros((len(batch), 2), dtype=torch.long)
+        for i, (_q, seq, pos) in enumerate(batch):
+            ids[i, : len(seq)] = torch.tensor(seq, dtype=torch.long)
+            mask[i, : len(seq)] = 1                                       # RIGHT padding
+            posn[i, 0] = pos["pre_think"]
+            posn[i, 1] = pos["post_think"] if pos["post_think"] is not None else pos["pre_think"]
+        enc = {"input_ids": ids.to(lm.hidden_device), "attention_mask": mask.to(lm.hidden_device)}
+        try:
+            acts = prefill_capture(lm, enc, tap, positions=posn)
+        except torch.cuda.OutOfMemoryError:
+            if len(batch) == 1:
+                raise
+            free_cuda()
+            mid = len(batch) // 2
+            run(batch[:mid])
+            run(batch[mid:])
+            return
+        for i, (q, _seq, pos) in enumerate(batch):
+            out[q] = {"positions": pos,
+                      "pre_think": {pct: a[i, 0] for pct, a in acts.items()},
+                      "post_think": ({pct: a[i, 1] for pct, a in acts.items()}
+                                     if pos["post_think"] is not None else None)}
+
+    try:
+        i = 0
+        while i < len(plan):
+            j = i + 1
+            while j < len(plan) and (j - i + 1) * len(plan[j][1]) <= cfg.EXTRACT_BATCH_TOKENS:
+                j += 1
+            run(plan[i:j])
+            i = j
+    finally:
+        if own_tap:
+            tap.close()
+    return out
+
+
 # %%
 # ============================================================================
 # CELL 11 — batched generation engine (resumable, OOM-adaptive)
 # ============================================================================
+
+
+HF_GEN_MAX_PROMPT = 1536     # HF generation path: longer prompts RAISE (they used to be truncated)
 
 
 def _stop_token_ids(tok, model) -> set[int]:
@@ -2624,6 +2856,21 @@ def close_token_id(tokenizer, spec: dict) -> int:
     if len(ids) != 1:
         raise AssertionError(f"{spec.get('hf_id')}: close token {spec['reasoning_close_token']!r} "
                              f"is {len(ids)} tokens {ids}, expected exactly 1")
+    return int(ids[0])
+
+
+def open_token_id(tokenizer, spec: dict) -> "int | None":
+    """The reasoning-OPEN special token as ONE id: Qwen `<think>`, Gemma `<|channel>`
+    (the leading special token of `reasoning_open_token` "<|channel>thought\n"). None
+    for models without reasoning tokens (PT)."""
+    op = spec.get("reasoning_open_token")
+    if not op:
+        return None
+    m = re.match(r"<[^<>\s]*>", op)
+    tok = m.group(0) if m else op.strip()
+    ids = list(tokenizer(tok, add_special_tokens=False)["input_ids"])
+    if len(ids) != 1:
+        raise AssertionError(f"{spec.get('hf_id')}: open token {tok!r} is {len(ids)} tokens {ids}, expected exactly 1")
     return int(ids[0])
 
 
@@ -2830,7 +3077,12 @@ def generate_batch(lm: LoadedModel, prompts: list[str], max_new_tokens: int,
     `skip_special_tokens=True` decode, kept as the backward-compatible `raw`.
     """
     tok = lm.tokenizer
-    enc = tok(prompts, return_tensors="pt", padding=True, truncation=True, max_length=1536)
+    enc = tok(prompts, return_tensors="pt", padding=True, truncation=False)
+    if enc["input_ids"].shape[1] > HF_GEN_MAX_PROMPT:
+        raise RuntimeError(
+            f"generate_batch: a prompt of {enc['input_ids'].shape[1]} tokens exceeds HF_GEN_MAX_PROMPT="
+            f"{HF_GEN_MAX_PROMPT}. Prompts are never truncated (that would silently cut the question "
+            f"or the reasoning open token).")
     enc = {k: v.to(lm.hidden_device) for k, v in enc.items()}
 
     # PLAN §6 / CHANGESforPLANv3 §4: the internal signal is a PRE-GENERATION
@@ -2903,8 +3155,7 @@ def count_thinking_tokens(tokenizer, trace: "str | None") -> int:
 
 def run_generation(lm: LoadedModel, items: list[dict], variant: str, tier: str, cfg: Config,
                    ckpt: Checkpoint, n_return: int = 1, temperature: float | None = None,
-                   capture_activations: bool = False, force_todo: bool = False,
-                   thinking_mode: str = "off") -> dict:
+                   force_todo: bool = False, thinking_mode: str = "off") -> dict:
     """Drive one (model, tier, variant, thinking_mode) pass with resume, OOM
     backoff, and periodic cache clearing. Returns a stats dict for the ledger.
 
@@ -2927,9 +3178,6 @@ def run_generation(lm: LoadedModel, items: list[dict], variant: str, tier: str, 
     temp = cfg.GEN_TEMPERATURE if temperature is None else temperature
     if use_vllm and temp != cfg.GEN_TEMPERATURE:
         raise ValueError("the vLLM backend uses the single study-wide GEN_TEMPERATURE (PLAN_v4 §3.1)")
-    tap = ActivationTap(lm, cfg.PERCENTILES) if capture_activations else None
-    act_store: dict[int, list[np.ndarray]] = defaultdict(list)
-    act_qids: list[str] = []
     t0 = time.time()
     n_batches = 0
 
@@ -2953,7 +3201,7 @@ def run_generation(lm: LoadedModel, items: list[dict], variant: str, tier: str, 
                 else:
                     ids_out: list = []
                     gens, acts, lps_hf, gens_raw = generate_batch(
-                        lm, prompts, max_new, temp, cfg.GEN_TOP_P, n_return, tap,
+                        lm, prompts, max_new, temp, cfg.GEN_TOP_P, n_return, None,
                         seed=batch_seed(seeds), thinking_mode=thinking_mode, ids_out=ids_out)
                     comps = [[dict(gen_ids=ids_out[j][k], finish_reason=None, forced_close=False,
                                    answer_truncated=None, thinking_tokens=None,
@@ -3033,11 +3281,6 @@ def run_generation(lm: LoadedModel, items: list[dict], variant: str, tier: str, 
                 stats["parse_ok"] += float(rec["parse_ok"])
                 stats["out_tokens"] += sum(len(t) for t in texts) // 4
 
-            if acts:
-                for p, arr in acts.items():
-                    act_store[p].append(arr)
-                act_qids.extend(it["qid"] for it in chunk)
-
             i += len(chunk)
             n_batches += 1
             pbar.update(len(chunk))
@@ -3046,67 +3289,78 @@ def run_generation(lm: LoadedModel, items: list[dict], variant: str, tier: str, 
         pbar.close()
     finally:
         ckpt.flush()
-        if tap is not None:
-            tap.close()
-
-    if act_store and cfg.SAVE_ACTIVATIONS:
-        save_activations(lm.name, tier, thinking_mode, act_qids, act_store, cfg)
 
     stats["seconds"] = round(time.time() - t0, 1)
     stats["parse_rate"] = stats["parse_ok"] / max(stats["generated"], 1)
     return stats
 
 
-def acts_path(model: str, tier: str, thinking_mode: str) -> Path:
-    """Activation shard. Phase 3 appends the tap suffix (`__pre_think` / `__post_think`)."""
-    return PATHS["acts"] / f"{model}__{tier}__{thinking_mode}.npz"
+def acts_path(model: str, tier: str, thinking_mode: str, tap: str = "pre_think") -> Path:
+    """Activation shard `activations/{model}__{tier}__{thinking_mode}__{tap}.npz`
+    (tap in `TAPS`). Sidecars: `.finiteness.json` and `.meta.json` next to it."""
+    return PATHS["acts"] / f"{model}__{tier}__{thinking_mode}__{tap}.npz"
 
 
-def save_activations(model: str, tier: str, thinking_mode: str, qids: list[str],
-                      store: dict[int, list[np.ndarray]], cfg: Config) -> None:
-    """Append-safe shard per (model, tier, thinking_mode). Stored float32 per PLAN §16."""
-    path = acts_path(model, tier, thinking_mode)
-    payload = {"qids": np.array(qids, dtype=object)}
-    fin: dict[str, dict] = {}
-    for p, chunks in store.items():
-        arr = np.concatenate(chunks, axis=0).astype(cfg.PROBE_STORE_DTYPE)
-        payload[f"p{p}"] = arr
-        fin[f"p{p}"] = finiteness_stats(arr)
-    if path.exists():                                # merge with a previous session
+def tap_shard_complete(model: str, tier: str, thinking_mode: str, tap: str,
+                       percentiles: Sequence[int]) -> "tuple[set[str], set[str]]":
+    """(qids stored with EVERY requested percentile, qids deliberately omitted
+    because this tap is undefined for them). Both empty when there is no shard."""
+    path = acts_path(model, tier, thinking_mode, tap)
+    if not path.exists():
+        return set(), set()
+    z = np.load(path, allow_pickle=True)
+    have = {f"p{p}" for p in percentiles}
+    done = {str(q) for q in z["qids"]} if have <= set(z.files) else set()
+    meta = json_read(path.with_suffix(".meta.json"), {}) or {}
+    return done, {str(q) for q in meta.get("omitted", [])}
+
+
+def save_tap_shard(model: str, tier: str, thinking_mode: str, tap: str, qids: list[str],
+                   store: dict[int, np.ndarray], meta_rows: dict[str, dict], omitted: list[str],
+                   layer_types: dict[int, str], cfg: Config) -> None:
+    """Write / merge one tap's shard: `qids` + one `p{pct}` array [n, hidden] per
+    percentile (`PROBE_STORE_DTYPE`), a `.finiteness.json` sidecar (Gate 3 pre-check)
+    and a `.meta.json` sidecar (positions, forced_close, unexpected_thought_block,
+    `layer_types` per percentile, qids omitted for this tap). A previous session's
+    rows are kept; a re-extracted qid replaces its old row."""
+    path = acts_path(model, tier, thinking_mode, tap)
+    if not qids:                  # tap undefined for every new row: record the omissions only
+        mpath = path.with_suffix(".meta.json")
+        meta = json_read(mpath, {}) or {}
+        meta.update({"model": model, "tier": tier, "thinking_mode": thinking_mode, "tap": tap,
+                     "layer_types": {str(p): t for p, t in layer_types.items()},
+                     "omitted": sorted(set(meta.get("omitted") or []) | {str(q) for q in omitted}),
+                     "rows": meta.get("rows") or {}})
+        json_write(mpath, meta)
+        return
+    new = {str(q): i for i, q in enumerate(qids)}
+    pcts = sorted(store)
+    old_qids: list[str] = []
+    old = None
+    if path.exists():
         old = np.load(path, allow_pickle=True)
         old_qids = [str(q) for q in old["qids"]]
-        new_qids = [str(q) for q in payload["qids"]]
-        old_map = {q: i for i, q in enumerate(old_qids)}
-        new_map = {q: i for i, q in enumerate(new_qids)}
-
-        payload_has_all_p = all(f"p{p}" in payload for p in cfg.PERCENTILES)
-        if set(old_qids).issubset(set(new_qids)) and payload_has_all_p:
-            merged_payload = payload
-        else:
-            all_qids = list(dict.fromkeys(new_qids + old_qids))
-            merged_payload = {"qids": np.array(all_qids, dtype=object)}
-            for p in cfg.PERCENTILES:
-                k = f"p{p}"
-                in_new = k in payload
-                in_old = k in old
-                if not in_new and not in_old:
-                    continue
-                sample_vec = payload[k][0] if in_new else old[k][0]
-                arr = np.zeros((len(all_qids), *sample_vec.shape), dtype=cfg.PROBE_STORE_DTYPE)
-                for out_idx, q in enumerate(all_qids):
-                    if in_new and q in new_map:
-                        arr[out_idx] = payload[k][new_map[q]]
-                    elif in_old and q in old_map:
-                        arr[out_idx] = old[k][old_map[q]]
-                merged_payload[k] = arr
-            if len(all_qids) < len(new_qids) + len(old_qids):
-                LOG.log("activations_deduped", model=model, tier=tier,
-                        before=len(new_qids) + len(old_qids), after=len(all_qids))
-        payload = merged_payload
-        fin = {k: finiteness_stats(payload[k]) for k in payload if k.startswith("p")}
+    keep = [i for i, q in enumerate(old_qids) if q not in new and all(f"p{p}" in old.files for p in pcts)]
+    all_q = [old_qids[i] for i in keep] + list(qids)
+    payload: dict[str, Any] = {"qids": np.array(all_q, dtype=object)}
+    fin: dict[str, dict] = {}
+    for p in pcts:
+        parts = ([old[f"p{p}"][keep]] if keep else []) + [np.asarray(store[p])]
+        arr = np.concatenate(parts, axis=0).astype(cfg.PROBE_STORE_DTYPE)
+        payload[f"p{p}"] = arr
+        fin[f"p{p}"] = finiteness_stats(arr)
+    mpath = path.with_suffix(".meta.json")
+    meta = json_read(mpath, {}) or {}
+    rows = {q: v for q, v in (meta.get("rows") or {}).items() if q in set(all_q)}
+    rows.update({str(q): v for q, v in meta_rows.items()})
+    omit = sorted((set(meta.get("omitted") or []) - set(all_q)) | {str(q) for q in omitted})
     (np.savez_compressed if cfg.COMPRESS_ACTIVATIONS else np.savez)(path, **payload)
     json_write(path.with_suffix(".finiteness.json"), fin)
-    LOG.log("activations_saved", model=model, tier=tier, thinking_mode=thinking_mode, n=len(payload["qids"]),
+    json_write(mpath, {"model": model, "tier": tier, "thinking_mode": thinking_mode, "tap": tap,
+                       "layer_types": {str(p): t for p, t in layer_types.items()},
+                       "rows": rows, "omitted": omit})
+    LOG.log("activations_saved", model=model, tier=tier, thinking_mode=thinking_mode, tap=tap,
+            n=len(all_q), omitted=len(omit),
             nonfinite=max((v["nonfinite_frac"] for v in fin.values()), default=0.0))
 
 
@@ -3237,25 +3491,87 @@ def assert_prompt_alignment(lm: LoadedModel, bank: dict, cfg: Config, thinking_m
             tiers=list(cfg.active_tiers()))
 
 
+def _first(v: Any) -> Any:
+    """sample[0]'s entry of a per-sample list field (scalar fields pass through)."""
+    return v[0] if isinstance(v, list) else v
+
+
 def stage_extract(lm: "LoadedModel | VLLMModel | None", bank: dict, cfg: Config,
                   committed: set[str], thinking_mode: str) -> dict:
-    """Signal 3 (activation capture) - PHASE 3b STUB.
+    """Signal 3: dual-tap activation capture (PLAN_v4 §3.2, §5.1), HF backend only.
 
-    PLAN_v4 §3.2: there is NO separate EXTRACT generation any more. The traced run
-    is `sample[0]`, whose final generated token ids are stored on the SAMPLE record
-    as `gen_ids0`, and whose text / answer / correctness `stage_grade` re-emits as
-    the synthetic `variant="EXTRACT"` row (`source="sample0"`).
-
-    TODO(Phase 3b): load the HF model in this (separate) process
-    (`load_model(name, cfg, backend="hf")`), build
-    `prompt_token_ids(tokenizer, build_prompt("SAMPLE", ...)) + gen_ids0` for every
-    committed item, prefill it once and tap `pre_think` / `post_think` at all 21
-    percentiles. Until then this stage logs and does nothing, so the pipeline runs.
+    There is NO separate EXTRACT generation: the traced run is `sample[0]`. For every
+    committed (model, tier) this reads the SAMPLE records, rebuilds the prompt exactly
+    as generation did (`build_prompt` + `prompt_token_ids`, so positions match), joins
+    `gen_ids0`, prefills `prompt_ids + gen_ids0[: close + 1]` once and writes one shard
+    per tap (`pre_think`, `post_think`) holding all `cfg.PERCENTILES`. Rows whose
+    post_think is undefined are omitted from that shard and listed in the log/meta.
+    Resumable: a (qid, tap) already stored with every percentile is not recomputed.
     """
-    LOG.log("extract_stub", thinking_mode=thinking_mode,
-            note="Phase 3b not implemented: no activations captured; EXTRACT labels come from "
-                 "sample[0] via stage_grade")
-    return {}
+    if not isinstance(lm, LoadedModel) or getattr(lm, "backend", "hf") != "hf":
+        raise RuntimeError("stage_extract needs an HF LoadedModel (run `--phase extract`, "
+                           "which loads one in its own process); got "
+                           f"{type(lm).__name__}.")
+    spec = lm.spec
+    hf_lt = model_layer_types(lm.model)
+    ltypes = percentile_layer_types(spec, hf_lt, cfg.PERCENTILES)
+    open_id, close_id = spec.get("reasoning_open_token_id"), spec.get("reasoning_close_token_id")
+    out: dict[str, dict] = {}
+    tap = ActivationTap(lm, cfg.PERCENTILES)
+    try:
+        for tier in cfg.active_tiers():
+            if cell_id(lm.name, tier) not in committed:
+                continue
+            t0 = time.time()
+            recs = {r["qid"]: r for r in jsonl_read(raw_path("sample", lm.name, tier, thinking_mode))}
+            gold = {r["qid"]: r for r in bank[tier]}
+            done = {tp: tap_shard_complete(lm.name, tier, thinking_mode, tp, cfg.PERCENTILES) for tp in TAPS}
+            todo: list[dict] = []
+            for qid, r in recs.items():
+                if qid not in gold:
+                    continue
+                if "gen_ids0" not in r:
+                    raise RuntimeError(
+                        f"{lm.name}/{tier}/{thinking_mode}: SAMPLE record {qid} has no `gen_ids0` "
+                        f"(written before Phase 3a). Regenerate the sample stage; extraction never "
+                        f"re-decodes text into ids.")
+                prompt = build_prompt("SAMPLE", gold[qid]["question"], TIER_SPECS[tier], spec,
+                                      lm.tokenizer, cfg, thinking_mode)
+                row = dict(qid=qid, prompt_ids=prompt_token_ids(lm.tokenizer, prompt),
+                           gen_ids0=[int(x) for x in r["gen_ids0"]],
+                           unexpected_thought_block=bool(_first(r.get("unexpected_thought_block", False))),
+                           forced_close=bool(_first(r.get("forced_close", False))))
+                pos = tap_positions(row["prompt_ids"], row["gen_ids0"], spec, thinking_mode, open_id,
+                                    close_id, row["unexpected_thought_block"])
+                have_pre = qid in done["pre_think"][0]
+                have_post = qid in done["post_think"][0] or (
+                    pos["post_think"] is None and qid in done["post_think"][1])
+                if not (have_pre and have_post):
+                    todo.append(row)
+            if not todo:
+                out[tier] = {"requested": len(recs), "todo": 0, "generated": 0}
+                continue
+            res = extract_taps(lm, todo, thinking_mode, cfg, tap=tap)
+            meta = {r["qid"]: dict(forced_close=r["forced_close"],
+                                   unexpected_thought_block=r["unexpected_thought_block"])
+                    for r in todo}
+            for tp in TAPS:
+                qs = [r["qid"] for r in todo if res[r["qid"]][tp] is not None]
+                omitted = [r["qid"] for r in todo if res[r["qid"]][tp] is None]
+                if omitted:
+                    LOG.log("extract_tap_undefined", model=lm.name, tier=tier,
+                            thinking_mode=thinking_mode, tap=tp, n=len(omitted), qids=omitted[:50])
+                store = {pct: np.stack([res[q][tp][pct] for q in qs]) for pct in cfg.PERCENTILES} if qs else {}
+                if cfg.SAVE_ACTIVATIONS and (qs or omitted):
+                    rows_meta = {q: {**meta[q], "pos": res[q]["positions"][tp],
+                                     "seq_len": res[q]["positions"]["seq_len"]} for q in qs}
+                    save_tap_shard(lm.name, tier, thinking_mode, tp, qs, store, rows_meta, omitted,
+                                   ltypes, cfg)
+            out[tier] = {"requested": len(recs), "todo": len(todo), "generated": len(todo),
+                         "seconds": round(time.time() - t0, 1)}
+    finally:
+        tap.close()
+    return out
 
 
 def evaluate_band_gate(bank: dict, cfg: Config, nli: "NLIGrader | None") -> dict:
@@ -3733,9 +4049,11 @@ from sklearn.pipeline import make_pipeline                       # noqa: E402
 from sklearn.preprocessing import StandardScaler                 # noqa: E402
 
 
-def load_activations(model: str, tier: str,
-                     thinking_mode: str) -> tuple[list[str], dict[int, np.ndarray]] | None:
-    path = acts_path(model, tier, thinking_mode)
+def load_activations(model: str, tier: str, thinking_mode: str,
+                     tap: str = "pre_think") -> tuple[list[str], dict[int, np.ndarray]] | None:
+    """One tap's shard: (qids, {percentile: [n, hidden]}). Rows whose tap is undefined
+    (e.g. post_think with no close token) are simply absent from the shard."""
+    path = acts_path(model, tier, thinking_mode, tap)
     if not path.exists():
         return None
     z = np.load(path, allow_pickle=True)
@@ -3744,11 +4062,72 @@ def load_activations(model: str, tier: str,
     return qids, mats
 
 
+def gate3_key(cell: str, thinking_mode: str = "off", tap: str = "pre_think") -> str:
+    """Key of one Gate 3 verdict. The v3 key (`cell`) is kept for the default view
+    (thinking off, pre_think); other modes / taps get a suffix so they are checked
+    and reported separately."""
+    base = cell if thinking_mode == "off" else f"{cell}__{thinking_mode}"
+    return base if tap == "pre_think" else f"{base}::{tap}"
+
+
+def _sweep_keys(sweep: pd.DataFrame) -> list[str]:
+    modes = sweep["thinking_mode"] if "thinking_mode" in sweep.columns else ["off"] * len(sweep)
+    taps = sweep["tap"] if "tap" in sweep.columns else ["pre_think"] * len(sweep)
+    return [gate3_key(c, m, t) for c, m, t in zip(sweep["cell"], modes, taps)]
+
+
+def default_probe_view(sweep: pd.DataFrame) -> pd.DataFrame:
+    """One curve per cell: `tap == "pre_think"` and the PRIMARY label, thinking off.
+    This is what v3 had, so H4 and the depth figure stay comparable to prod500.
+    # Phase 4: H5 (thinking effect) must read `tap == "post_think"` rows and the
+    # thinking-on curves from the full sweep instead of this view."""
+    if not len(sweep):
+        return sweep
+    keep = np.ones(len(sweep), dtype=bool)
+    if "tap" in sweep.columns:
+        keep &= (sweep["tap"] == "pre_think").to_numpy()
+    if "primary" in sweep.columns:
+        keep &= sweep["primary"].astype(bool).to_numpy()
+    if "thinking_mode" in sweep.columns:
+        keep &= (sweep["thinking_mode"] == "off").to_numpy()
+    return sweep[keep].copy()
+
+
+def pct_unanimous_table(entropy: pd.DataFrame) -> dict[str, float]:
+    """Per (model|tier|thinking_mode): share of items whose N samples all landed in ONE
+    semantic cluster (`confidence_behavioral` at its maximum). When this exceeds 0.5 the
+    median split of the `entropy` label degenerates to unanimous vs. not-unanimous
+    (PLAN_v4 §5.2) - accepted, and reported."""
+    out: dict[str, float] = {}
+    if not len(entropy):
+        return out
+    df = entropy
+    modes = df["thinking_mode"] if "thinking_mode" in df.columns else pd.Series(["off"] * len(df), index=df.index)
+    for (m, t, th), g in df.assign(_mode=modes).groupby(["model", "tier", "_mode"]):
+        conf = pd.to_numeric(g["confidence_behavioral"], errors="coerce")
+        ok = conf.notna()
+        if not ok.any():
+            continue
+        if "n_clusters" in g.columns and pd.to_numeric(g["n_clusters"], errors="coerce").notna().any():
+            una = pd.to_numeric(g["n_clusters"], errors="coerce") == 1
+        else:
+            una = conf >= 1.0 - 1e-9
+        out[f"{m}|{t}|{th}"] = float((una & ok).sum() / ok.sum())
+    return out
+
+
 def probe_labels(model: str, tier: str, qids: list[str], graded: pd.DataFrame,
                   entropy: pd.DataFrame, cfg: Config,
                   split_of: "dict | None" = None,
-                  thinking_mode: "str | None" = None) -> tuple[np.ndarray, np.ndarray]:
-    """Returns (y, mask). Binary correctness or thresholded semantic entropy.
+                  thinking_mode: "str | None" = None,
+                  label: "str | None" = None) -> tuple[np.ndarray, np.ndarray]:
+    """Returns (y, mask) for one probe label (PLAN_v4 §5.2).
+
+    entropy                  median split of `confidence_behavioral` (TRAIN-split median)
+    sample_majority_correct  >= 0.5 of the cell's graded SAMPLE rows are correct
+    trace_correct            correctness of sample[0] (the graded EXTRACT row, source "sample0")
+    correct                  legacy: EXTRACT, else FORCED, else SAMPLE[0]
+    None                     legacy `cfg.PROBE_LABEL` ("entropy", else "correct")
 
     `thinking_mode` restricts graded / entropy rows to that mode (None = no
     filter, for frames that carry no `thinking_mode` column).
@@ -3758,25 +4137,48 @@ def probe_labels(model: str, tier: str, qids: list[str], graded: pd.DataFrame,
             return df[df.thinking_mode == thinking_mode]
         return df
     entropy, graded = _mode(entropy), _mode(graded)
-    if cfg.PROBE_LABEL == "entropy" and len(entropy):
+    if label is None:
+        label = "entropy" if (cfg.PROBE_LABEL == "entropy" and len(entropy)) else "correct"
+    none = (np.zeros(len(qids), dtype=int), np.zeros(len(qids), dtype=bool))
+    if label == "entropy":
+        if not len(entropy):
+            return none
         sub = entropy[(entropy.model == model) & (entropy.tier == tier)].set_index("qid")
         vals = np.array([sub["confidence_behavioral"].get(q, np.nan) for q in qids], dtype=float)
         mask = np.isfinite(vals)
         # The median that defines the split is a fitted quantity, so it comes
         # from TRAIN rows only. Taking it over train+cal+test lets the test
-        # split influence its own labels — a leak that matters more now that
+        # split influence its own labels - a leak that matters more now that
         # "entropy" is the default probe label.
         tr_mask = mask & np.array([split_of.get(q) == "train" for q in qids]) \
             if split_of else mask
         src_vals = vals[tr_mask] if tr_mask.any() else vals[mask]
         med = float(np.nanmedian(src_vals)) if src_vals.size else 0.5
         return (vals >= med).astype(int), mask
-    # Label priority. EXTRACT is the greedy pass whose activations were tapped,
-    # so it is the only variant whose correctness the probe is actually being
-    # asked to predict (PLAN §6·1). FORCED is the next-closest single greedy
-    # answer. SAMPLE is a T>0 draw and is a last resort: using it means the
-    # probe is trained on "was one stochastic sample right", which is label
-    # noise relative to the activation it is paired with.
+    if label == "sample_majority_correct":
+        if not len(graded) or "variant" not in graded.columns:
+            return none
+        cell = graded[(graded.model == model) & (graded.tier == tier) & (graded.variant == "SAMPLE")]
+        frac = cell.groupby("qid")["correct"].apply(lambda x: float(np.mean(x.astype(float))))
+        vals = np.array([frac.get(q, np.nan) for q in qids], dtype=float)
+        return (vals >= 0.5).astype(int), np.isfinite(vals)
+    if label == "trace_correct":
+        if not len(graded) or "variant" not in graded.columns:
+            return none
+        cell = graded[(graded.model == model) & (graded.tier == tier) & (graded.variant == "EXTRACT")
+                      & (graded.sample_idx == 0)]
+        if "source" in cell.columns:
+            cell = cell[cell["source"] == "sample0"]
+        lut = dict(zip(cell["qid"], cell["correct"].astype(int)))
+        vals = np.array([lut.get(q, -1) for q in qids])
+        return np.clip(vals, 0, 1), vals >= 0
+    if label != "correct":
+        raise ValueError(f"unknown probe label {label!r}")
+    # Legacy label priority. EXTRACT is the pass whose activations were tapped, so it is
+    # the only variant whose correctness the probe is actually being asked to predict
+    # (PLAN §6·1). FORCED is the next-closest single answer. SAMPLE is a T>0 draw and is a
+    # last resort: using it means the probe is trained on "was one stochastic sample
+    # right", which is label noise relative to the activation it is paired with.
     cell = graded[(graded.model == model) & (graded.tier == tier)]
     sub = cell[cell.variant == "EXTRACT"]
     source = "EXTRACT"
@@ -3791,6 +4193,52 @@ def probe_labels(model: str, tier: str, qids: list[str], graded: pd.DataFrame,
     lut = dict(zip(sub["qid"], sub["correct"].astype(int)))
     vals = np.array([lut.get(q, -1) for q in qids])
     return np.clip(vals, 0, 1), vals >= 0
+
+
+def class_balance_guard(y: np.ndarray, tr: np.ndarray, ca: np.ndarray, te: np.ndarray,
+                        cfg: Config) -> "dict | None":
+    """PLAN_v4 §5.3: None when min(n_pos, n_neg) >= PROBE_MIN_CLASS_TRAIN on train and
+    >= PROBE_MIN_CLASS_EVAL on calibration and test; otherwise the counts + the failing
+    splits (the caller logs `probe_skipped_class_imbalance` and lists the cell)."""
+    counts, bad = {}, []
+    for name, m, need in (("train", tr, cfg.PROBE_MIN_CLASS_TRAIN), ("cal", ca, cfg.PROBE_MIN_CLASS_EVAL),
+                          ("test", te, cfg.PROBE_MIN_CLASS_EVAL)):
+        npos, nneg = int((y[m] == 1).sum()), int((y[m] == 0).sum())
+        counts[name] = {"n_pos": npos, "n_neg": nneg}
+        if min(npos, nneg) < need:
+            bad.append(name)
+    return {"counts": counts, "failing_splits": bad} if bad else None
+
+
+def trace_baseline_auroc(texts: list[str], lengths: list[float], y: np.ndarray,
+                         tr_idx: np.ndarray, ca_idx: np.ndarray, seed: int) -> float:
+    """PLAN_v4 §5.3 post_think baseline: logistic regression on trace TF-IDF plus
+    log(1 + trace length in tokens), fitted on train, AUROC on calibration (the same
+    split / metric as the prompt-only baseline). A post_think probe that does not beat
+    this is reading "long trace = hard item"."""
+    from scipy.sparse import csr_matrix, hstack
+    try:
+        vec = TfidfVectorizer(max_features=4000, ngram_range=(1, 2), min_df=2)
+        Xt_tr = vec.fit_transform([texts[i] for i in tr_idx])
+        Xt_ca = vec.transform([texts[i] for i in ca_idx])
+        ln = np.log1p(np.asarray(lengths, dtype=float)).reshape(-1, 1)
+        sc = StandardScaler().fit(ln[tr_idx])
+        Xtr = hstack([Xt_tr, csr_matrix(sc.transform(ln[tr_idx]))]).tocsr()
+        Xca = hstack([Xt_ca, csr_matrix(sc.transform(ln[ca_idx]))]).tocsr()
+        clf = LogisticRegression(max_iter=1000, random_state=seed).fit(Xtr, y[tr_idx])
+        return safe_auroc(y[ca_idx], clf.predict_proba(Xca)[:, 1])
+    except Exception:                                      # noqa: BLE001
+        return float("nan")
+
+
+def sample0_traces(model: str, tier: str, thinking_mode: str) -> dict[str, tuple[str, float]]:
+    """qid -> (sample[0]'s thinking trace text, its length in tokens) from the raw SAMPLE records."""
+    out: dict[str, tuple[str, float]] = {}
+    for r in jsonl_read(raw_path("sample", model, tier, thinking_mode)):
+        tr, n = _first(r.get("thinking_trace")), _first(r.get("thinking_tokens"))
+        tr = tr or ""
+        out[r["qid"]] = (tr, float(n) if n is not None else float(len(tr.split())))
+    return out
 
 
 def fit_probe(X: np.ndarray, y: np.ndarray, cfg: Config, seed: int, C: float = 1.0) -> Any:
@@ -3869,152 +4317,244 @@ def safe_auroc(y: np.ndarray, s: np.ndarray) -> float:
 
 def stage_probe(bank: dict, graded: pd.DataFrame, entropy: pd.DataFrame,
                 committed: dict, cfg: Config) -> pd.DataFrame:
-    """One logistic probe per (cell × percentile). Layer selection happens on
-    the CALIBRATION split only (PLAN §6·6, §14.2) — never train, never test."""
+    """One logistic probe per (cell x thinking_mode x tap x label x percentile). Layer
+    selection happens on the CALIBRATION split only (PLAN §6·6, §14.2) - never train,
+    never test.
+
+    Labels come from `cfg.PROBE_LABELS[tap]`: the FIRST is the primary (`primary=True`;
+    it drives H4 onsets, Gate 3 and `internal_scores`), the rest are secondary rows.
+    Cells that fail the class-balance guard are NOT fitted and are listed in
+    `derived/probe_skipped.json` (and logged `probe_skipped_class_imbalance`)."""
     rows = []
+    skipped: list[dict] = []
     gate3_blocked: dict[str, dict] = {}
     split_of = {t: {r["qid"]: r["split"] for r in bank[t]} for t in bank}
     qtext = {t: {r["qid"]: r["question"] for r in bank[t]} for t in bank}
+    unanimous = pct_unanimous_table(entropy)
+    json_write(PATHS["derived"] / "pct_unanimous.json", unanimous)
 
-    # One probe family per (cell, thinking_mode). `cell` stays (model, tier);
-    # the mode is carried in its own column (Phase 4 teaches the analysis to
-    # group on it). Gate-3 block records are keyed per mode so they cannot
-    # overwrite each other.
     for cid, v, mode in [(c, v_, m_) for c, v_ in committed.items() if v_["committed"]
                          for m_ in cfg.thinking_modes_for(v_["model"])]:
         model, tier = v["model"], v["tier"]
-        bkey = cid if mode == "off" else f"{cid}__{mode}"
-        loaded = load_activations(model, tier, mode)
-        if loaded is None:
-            continue
-        qids, mats = loaded
-        splits = np.array([split_of[tier].get(q, "train") for q in qids])
-        y, mask = probe_labels(model, tier, qids, graded, entropy, cfg,
-                               split_of=split_of.get(tier, {}), thinking_mode=mode)
-        fin = json_read(acts_path(model, tier, mode).with_suffix(".finiteness.json"), {})
-
-        tr = mask & (splits == "train")
-        ca = mask & (splits == "calibration")
-        te = mask & (splits == "test")
-        if tr.sum() < 20 or ca.sum() < 10:
-            LOG.log("probe_skipped", cell=cid, n_train=int(tr.sum()), n_cal=int(ca.sum()))
-            continue
-
-        # Gate 3 is a PRE-check, not a post-hoc note. It used to be computed
-        # and then ignored, so probes were fitted on activations already known
-        # to contain NaN/Inf and the resulting AUROC was reported alongside
-        # clean cells (AUDIT finding 8). Block on both the stored finiteness
-        # record and the arrays actually in hand — a stale or missing
-        # .finiteness.json must not buy a dirty cell a free pass.
-        if cfg.GATE3_ENFORCE:
-            # Element-level, to match the `nonfinite_frac` the finiteness
-            # record stores; row counts are reported alongside so a single bad
-            # row is distinguishable from a systematically corrupt shard.
-            stored_bad = max((v.get("nonfinite_frac", 0.0) for v in fin.values()), default=0.0)
-            runtime_bad = max((float(1.0 - np.isfinite(m).mean()) if m.size else 0.0)
-                              for m in mats.values()) if mats else 0.0
-            bad_rows = {f"p{k}": int((~np.isfinite(m).all(axis=1)).sum())
-                        for k, m in mats.items() if m.size}
-            if stored_bad > 0.0 or runtime_bad > 0.0:
-                gate3_blocked[bkey] = {"stored_nonfinite_frac": float(stored_bad),
-                                      "runtime_nonfinite_frac": float(runtime_bad),
-                                      "nonfinite_rows_by_pct": bad_rows,
-                                      "n_rows": int(len(qids))}
-                LOG.log("gate3_block", cell=cid, stored=round(stored_bad, 8),
-                        runtime=round(runtime_bad, 8), nonfinite_rows=bad_rows,
-                        note="dirty activations — probe not fitted (Gate 3). "
-                             "Set GATE3_ENFORCE=False to fit anyway and inspect.")
+        pu = unanimous.get(f"{model}|{tier}|{mode}", float("nan"))
+        traces = None
+        for tap in TAPS:
+            loaded = load_activations(model, tier, mode, tap)
+            if loaded is None:
                 continue
+            bkey = gate3_key(cid, mode, tap)
+            qids, mats = loaded
+            meta = json_read(acts_path(model, tier, mode, tap).with_suffix(".meta.json"), {}) or {}
+            ltype = {int(k): t for k, t in (meta.get("layer_types") or {}).items()}
+            labels = tuple(cfg.PROBE_LABELS.get(tap, ())) or ((cfg.PROBE_LABEL,) if tap == "pre_think" else ())
+            splits = np.array([split_of[tier].get(q, "train") for q in qids])
+            fin = json_read(acts_path(model, tier, mode, tap).with_suffix(".finiteness.json"), {})
 
-        for pct in cfg.PERCENTILES:
-            X = mats.get(pct)
-            if X is None:
-                continue
-            finite_rows = np.isfinite(X).all(axis=1)
-            tr_p, ca_p, te_p = tr & finite_rows, ca & finite_rows, te & finite_rows
-            if tr_p.sum() < 20 or ca_p.sum() < 10 or len(np.unique(y[tr_p])) < 2:
-                continue
-
-            C_sel, C_meta = select_probe_C(X[tr_p], y[tr_p], cfg, cfg.SEED)
-            clf = fit_probe(X[tr_p], y[tr_p], cfg, cfg.SEED, C=C_sel)
-            s_tr = clf.predict_proba(X[tr_p])[:, 1]
-            s_ca = clf.predict_proba(X[ca_p])[:, 1]
-            s_te = clf.predict_proba(X[te_p])[:, 1] if te_p.sum() else np.array([])
-
-            # Label-shuffle null (PLAN §14.1)
-            rng = np.random.default_rng(cfg.SEED + pct)
-            null = []
-            for _ in range(cfg.LABEL_SHUFFLE_REPEATS):
-                yp = rng.permutation(y[tr_p])
-                if len(np.unique(yp)) < 2:
+            # Gate 3 is a PRE-check, not a post-hoc note. It used to be computed
+            # and then ignored, so probes were fitted on activations already known
+            # to contain NaN/Inf and the resulting AUROC was reported alongside
+            # clean cells (AUDIT finding 8). Block on both the stored finiteness
+            # record and the arrays actually in hand - a stale or missing
+            # .finiteness.json must not buy a dirty cell a free pass.
+            if cfg.GATE3_ENFORCE:
+                # Element-level, to match the `nonfinite_frac` the finiteness
+                # record stores; row counts are reported alongside so a single bad
+                # row is distinguishable from a systematically corrupt shard.
+                stored_bad = max((v_.get("nonfinite_frac", 0.0) for v_ in fin.values()), default=0.0)
+                runtime_bad = max((float(1.0 - np.isfinite(m).mean()) if m.size else 0.0)
+                                  for m in mats.values()) if mats else 0.0
+                bad_rows = {f"p{k}": int((~np.isfinite(m).all(axis=1)).sum())
+                            for k, m in mats.items() if m.size}
+                if stored_bad > 0.0 or runtime_bad > 0.0:
+                    gate3_blocked[bkey] = {"stored_nonfinite_frac": float(stored_bad),
+                                          "runtime_nonfinite_frac": float(runtime_bad),
+                                          "nonfinite_rows_by_pct": bad_rows,
+                                          "n_rows": int(len(qids)), "tap": tap}
+                    LOG.log("gate3_block", cell=cid, tap=tap, stored=round(stored_bad, 8),
+                            runtime=round(runtime_bad, 8), nonfinite_rows=bad_rows,
+                            note="dirty activations - probe not fitted (Gate 3). "
+                                 "Set GATE3_ENFORCE=False to fit anyway and inspect.")
                     continue
-                # Refit at the SELECTED C: a null fitted at a different
-                # regularisation strength is not a null for this probe.
-                null.append(safe_auroc(y[ca_p], fit_probe(X[tr_p], yp, cfg, cfg.SEED, C=C_sel)
-                                       .predict_proba(X[ca_p])[:, 1]))
-            null = np.array([x for x in null if np.isfinite(x)])
 
-            # Surface / prompt-only baseline (PLAN §14.1, §17.3)
-            auroc_surface = float("nan")
-            if cfg.SURFACE_BASELINE:
-                try:
-                    texts = [qtext[tier].get(q, "") for q in qids]
-                    vec = TfidfVectorizer(max_features=4000, ngram_range=(1, 2), min_df=2)
-                    Xs = vec.fit_transform([texts[i] for i in np.where(tr_p)[0]])
-                    sclf = LogisticRegression(max_iter=1000, random_state=cfg.SEED).fit(Xs, y[tr_p])
-                    Xc = vec.transform([texts[i] for i in np.where(ca_p)[0]])
-                    auroc_surface = safe_auroc(y[ca_p], sclf.predict_proba(Xc)[:, 1])
-                except Exception:                          # noqa: BLE001
-                    pass
+            for li, label in enumerate(labels):
+                primary = li == 0
+                ident = dict(cell=cid, model=model, tier=tier, thinking_mode=mode, tap=tap, label=label)
+                y, mask = probe_labels(model, tier, qids, graded, entropy, cfg,
+                                       split_of=split_of.get(tier, {}), thinking_mode=mode, label=label)
+                tr = mask & (splits == "train")
+                ca = mask & (splits == "calibration")
+                te = mask & (splits == "test")
+                if tr.sum() < 20 or ca.sum() < 10:
+                    LOG.log("probe_skipped", cell=cid, tap=tap, label=label,
+                            n_train=int(tr.sum()), n_cal=int(ca.sum()))
+                    skipped.append({**ident, "reason": "too_few_rows",
+                                    "n_train": int(tr.sum()), "n_cal": int(ca.sum())})
+                    continue
+                bad = class_balance_guard(y, tr, ca, te, cfg)
+                if bad is not None:
+                    LOG.log("probe_skipped_class_imbalance", cell=cid, tap=tap, label=label,
+                            thinking_mode=mode, counts=bad["counts"], failing=bad["failing_splits"])
+                    skipped.append({**ident, "reason": "class_imbalance", **bad})
+                    continue
 
-            auroc_cal = safe_auroc(y[ca_p], s_ca)
-            rows.append(dict(
-                cell=cid, model=model, tier=tier, thinking_mode=mode,
-                family=TIER_SPECS[tier]["family"],
-                params_b=MODEL_SPECS[model]["params_b"], layer_pct=pct,
-                layer_index=percentile_layers(MODEL_SPECS[model]["layers"], [pct])[pct],
-                n_train=int(tr_p.sum()), n_cal=int(ca_p.sum()), n_test=int(te_p.sum()),
-                base_rate=float(y[tr_p].mean()),
-                auroc_train=safe_auroc(y[tr_p], s_tr), auroc_cal=auroc_cal,
-                auroc_test=safe_auroc(y[te_p], s_te) if te_p.sum() else float("nan"),
-                auroc_null_mean=float(null.mean()) if null.size else float("nan"),
-                auroc_null_p95=float(np.percentile(null, 95)) if null.size else float("nan"),
-                beats_null=bool(null.size and auroc_cal > np.percentile(null, 95)),
-                auroc_surface=auroc_surface,
-                beats_surface=bool(np.isfinite(auroc_surface) and auroc_cal > auroc_surface),
-                nonfinite_frac=fin.get(f"p{pct}", {}).get("nonfinite_frac", 0.0),
-                meets_gate=bool(np.isfinite(auroc_cal) and auroc_cal >= cfg.AUROC_GATE),
-                probe_C=float(C_sel), probe_C_method=C_meta["method"],
-                probe_C_grid=json.dumps(C_meta["grid"]),
-            ))
+                # Surface / prompt-only baseline (PLAN §14.1, §17.3) - both taps. It does
+                # not depend on the layer, so it is fitted once per label.
+                all_finite = (np.logical_and.reduce([np.isfinite(m).all(axis=1) for m in mats.values()])
+                              if mats else np.ones(len(qids), dtype=bool))
+                trf, caf = tr & all_finite, ca & all_finite
+                auroc_surface = float("nan")
+                if cfg.SURFACE_BASELINE:
+                    try:
+                        texts = [qtext[tier].get(q, "") for q in qids]
+                        vec = TfidfVectorizer(max_features=4000, ngram_range=(1, 2), min_df=2)
+                        Xs = vec.fit_transform([texts[i] for i in np.where(trf)[0]])
+                        sclf = LogisticRegression(max_iter=1000, random_state=cfg.SEED).fit(Xs, y[trf])
+                        Xc = vec.transform([texts[i] for i in np.where(caf)[0]])
+                        auroc_surface = safe_auroc(y[caf], sclf.predict_proba(Xc)[:, 1])
+                    except Exception:                          # noqa: BLE001
+                        pass
+                # post_think only: trace-length + trace-TF-IDF baseline (same split / metric).
+                auroc_trace = float("nan")
+                if tap == "post_think" and cfg.SURFACE_BASELINE:
+                    traces = traces if traces is not None else sample0_traces(model, tier, mode)
+                    auroc_trace = trace_baseline_auroc(
+                        [traces.get(q, ("", 0.0))[0] for q in qids], [traces.get(q, ("", 0.0))[1] for q in qids],
+                        y, np.where(trf)[0], np.where(caf)[0], cfg.SEED)
+
+                for pct in cfg.PERCENTILES:
+                    X = mats.get(pct)
+                    if X is None:
+                        continue
+                    finite_rows = np.isfinite(X).all(axis=1)
+                    tr_p, ca_p, te_p = tr & finite_rows, ca & finite_rows, te & finite_rows
+                    if tr_p.sum() < 20 or ca_p.sum() < 10 or len(np.unique(y[tr_p])) < 2:
+                        continue
+
+                    C_sel, C_meta = select_probe_C(X[tr_p], y[tr_p], cfg, cfg.SEED)
+                    clf = fit_probe(X[tr_p], y[tr_p], cfg, cfg.SEED, C=C_sel)
+                    s_tr = clf.predict_proba(X[tr_p])[:, 1]
+                    s_ca = clf.predict_proba(X[ca_p])[:, 1]
+                    s_te = clf.predict_proba(X[te_p])[:, 1] if te_p.sum() else np.array([])
+
+                    # Label-shuffle null (PLAN §14.1)
+                    rng = np.random.default_rng(cfg.SEED + pct)
+                    null = []
+                    for _ in range(cfg.LABEL_SHUFFLE_REPEATS):
+                        yp = rng.permutation(y[tr_p])
+                        if len(np.unique(yp)) < 2:
+                            continue
+                        # Refit at the SELECTED C: a null fitted at a different
+                        # regularisation strength is not a null for this probe.
+                        null.append(safe_auroc(y[ca_p], fit_probe(X[tr_p], yp, cfg, cfg.SEED, C=C_sel)
+                                               .predict_proba(X[ca_p])[:, 1]))
+                    null = np.array([x for x in null if np.isfinite(x)])
+
+                    auroc_cal = safe_auroc(y[ca_p], s_ca)
+                    lidx = percentile_layers(MODEL_SPECS[model]["layers"], [pct])[pct]
+                    rows.append(dict(
+                        **ident, primary=bool(primary), family=TIER_SPECS[tier]["family"],
+                        params_b=MODEL_SPECS[model]["params_b"], layer_pct=pct,
+                        layer_index=lidx, layer_type=ltype.get(pct),
+                        rel_depth=float(lidx / MODEL_SPECS[model]["layers"]),
+                        n_train=int(tr_p.sum()), n_cal=int(ca_p.sum()), n_test=int(te_p.sum()),
+                        base_rate=float(y[tr_p].mean()),
+                        pct_unanimous=pu, median_degenerate=bool(np.isfinite(pu) and pu > 0.5),
+                        auroc_train=safe_auroc(y[tr_p], s_tr), auroc_cal=auroc_cal,
+                        auroc_test=safe_auroc(y[te_p], s_te) if te_p.sum() else float("nan"),
+                        auroc_null_mean=float(null.mean()) if null.size else float("nan"),
+                        auroc_null_p95=float(np.percentile(null, 95)) if null.size else float("nan"),
+                        beats_null=bool(null.size and auroc_cal > np.percentile(null, 95)),
+                        auroc_surface=auroc_surface,
+                        beats_surface=bool(np.isfinite(auroc_surface) and auroc_cal > auroc_surface),
+                        auroc_trace=auroc_trace,
+                        beats_trace=bool(np.isfinite(auroc_trace) and auroc_cal > auroc_trace),
+                        nonfinite_frac=fin.get(f"p{pct}", {}).get("nonfinite_frac", 0.0),
+                        meets_gate=bool(np.isfinite(auroc_cal) and auroc_cal >= cfg.AUROC_GATE),
+                        probe_C=float(C_sel), probe_C_method=C_meta["method"],
+                        probe_C_grid=json.dumps(C_meta["grid"]),
+                    ))
     df = pd.DataFrame(rows)
     if len(df):
         df.to_parquet(PATHS["derived"] / "probe_sweep.parquet", index=False)
     json_write(PATHS["derived"] / "gate3_blocked_cells.json", gate3_blocked)
+    json_write(PATHS["derived"] / "probe_skipped.json", skipped)
     LOG.log("probe_sweep", rows=len(df), cells=int(df["cell"].nunique()) if len(df) else 0,
-            gate3_blocked=len(gate3_blocked))
+            gate3_blocked=len(gate3_blocked), skipped=len(skipped),
+            skipped_class_imbalance=sum(1 for s_ in skipped if s_["reason"] == "class_imbalance"))
     return df
 
 
+def check_pre_think_identity(model: str, tier: str) -> "dict | None":
+    """PLAN_v4 §7 Gate 5 check 1: for models whose prompt prefix up to `pre_think` is
+    byte-identical across thinking modes (`thinking_toggle == "qwen_kwarg"`), causal
+    attention forces the `pre_think` activations to be identical. Returns
+    {"n": rows compared, "max_abs_diff": {pct: max |on - off|}, "max_abs_diff_overall": float}
+    - or None when the model is not such a model or a shard is missing. REPORTS, does
+    not block (the tolerance is frozen in Phase 5A)."""
+    if MODEL_SPECS[model].get("thinking_toggle") != "qwen_kwarg":
+        return None
+    a, b = load_activations(model, tier, "off", "pre_think"), load_activations(model, tier, "on", "pre_think")
+    if a is None or b is None:
+        return None
+    qa, ma = a
+    qb, mb = b
+    ib = {q: i for i, q in enumerate(qb)}
+    common = [(i, ib[q]) for i, q in enumerate(qa) if q in ib]
+    if not common:
+        return None
+    ia, ibb = [c[0] for c in common], [c[1] for c in common]
+    diffs = {int(p): float(np.abs(ma[p][ia].astype(np.float64) - mb[p][ibb].astype(np.float64)).max())
+             for p in sorted(set(ma) & set(mb))}
+    return {"n": len(common), "max_abs_diff": diffs,
+            "max_abs_diff_overall": max(diffs.values()) if diffs else float("nan")}
+
+
+def stage_gate5_identity(cfg: Config, committed: "dict | None" = None) -> dict:
+    """Gate 5 check 1 over every cell with both modes extracted; writes
+    `derived/gate5_pre_think_identity.json`."""
+    out: dict[str, dict] = {}
+    for model in cfg.active_models():
+        for tier in cfg.active_tiers():
+            res = check_pre_think_identity(model, tier)
+            if res is not None:
+                out[cell_id(model, tier)] = res
+    json_write(PATHS["derived"] / "gate5_pre_think_identity.json", out)
+    LOG.log("gate5_pre_think_identity", cells=len(out),
+            worst=max((v["max_abs_diff_overall"] for v in out.values()), default=None))
+    return out
+
+
 def gate3_verdict(sweep: pd.DataFrame, cfg: Config, blocked: "dict | None" = None) -> dict:
-    """Per-cell: finiteness pre-check, the p0 negative control, then >=1
-    percentile with AUROC >= gate that also beats the shuffle null and the
-    surface baseline.
+    """Per (cell, thinking_mode, tap) - keyed by `gate3_key`, which is just `cell` for the
+    default view (thinking off, pre_think) - over the PRIMARY label's rows: finiteness
+    pre-check, the p0 negative control, then >=1 percentile with AUROC >= gate that also
+    beats the shuffle null and the surface baseline. Both taps are checked and reported
+    separately (PLAN_v4 §5.3, §7); post_think entries also report `beats_trace` (the
+    trace-length baseline), which does not gate.
 
     The p0 control is the load-bearing one. Percentile 0 is the output of
-    `embed_tokens` at the LAST PROMPT TOKEN — under every prompt template in
-    PLAN §4/§6 that position is a fixed template suffix, and a token embedding
-    carries no position or context, so p0 is the SAME VECTOR for every question
-    in a cell. A probe on a constant cannot separate anything: AUROC must be
-    ~0.50. The pre-audit tap scored 0.717 there, which is exactly how the
-    audit established it was reading a generated token rather than a prompt
+    `embed_tokens` at the TAPPED token - under every prompt template a fixed
+    template token (the newline after the assistant header, the close token, ...),
+    and a token embedding carries no position or context, so p0 is the SAME VECTOR
+    for every question in a cell. A probe on a constant cannot separate anything:
+    AUROC must be ~0.50. The pre-audit tap scored 0.717 there, which is exactly how
+    the audit established it was reading a generated token rather than a prompt
     token. Making this blocking means that class of bug can never again reach
     a results table unnoticed.
     """
     out = {}
     blocked = blocked or {}
     tol = float(cfg.P0_NEG_CONTROL_TOL)
-    for cell, g in (sweep.groupby("cell") if len(sweep) else []):
+    sw = sweep
+    if len(sw):
+        sw = sw.copy()
+        if "thinking_mode" not in sw.columns:
+            sw["thinking_mode"] = "off"
+        if "tap" not in sw.columns:
+            sw["tap"] = "pre_think"
+        if "primary" in sw.columns:
+            sw = sw[sw["primary"].astype(bool)]
+    for (cell, mode, tap), g in (sw.groupby(["cell", "thinking_mode", "tap"]) if len(sw) else []):
         worst_finite = float(g["nonfinite_frac"].max())
         best = g.loc[g["auroc_cal"].idxmax()] if g["auroc_cal"].notna().any() else None
 
@@ -4031,19 +4571,23 @@ def gate3_verdict(sweep: pd.DataFrame, cfg: Config, blocked: "dict | None" = Non
         if not clean:
             diagnosis = "dirty activations"
         elif not p0_ok:
-            diagnosis = ("p0 negative control FAILED — the tap is not reading a constant "
-                         "prompt-ending token (see AUDIT finding 1)" if np.isfinite(p0_dev)
-                         else "p0 negative control unavailable — no p0 probe was fitted")
+            diagnosis = ("p0 negative control FAILED - the tap is not reading a constant "
+                         "template token (see AUDIT finding 1)" if np.isfinite(p0_dev)
+                         else "p0 negative control unavailable - no p0 probe was fitted")
         elif not signal_ok:
             diagnosis = "clean activations, no signal"
         else:
             diagnosis = "pass"
-        out[cell] = {
+        out[gate3_key(cell, mode, tap)] = {
+            "cell": cell, "thinking_mode": mode, "tap": tap,
+            "label": (str(best["label"]) if best is not None and "label" in best.index else None),
             "activations_clean": clean, "worst_nonfinite_frac": worst_finite,
             "best_layer_pct": int(best["layer_pct"]) if best is not None else None,
             "best_auroc_cal": float(best["auroc_cal"]) if best is not None else None,
             "beats_null": bool(best["beats_null"]) if best is not None else False,
             "beats_surface": bool(best["beats_surface"]) if best is not None else False,
+            "beats_trace": (bool(best["beats_trace"]) if best is not None and "beats_trace" in best.index
+                            and tap == "post_think" else None),
             "probe_C": (float(pd.to_numeric(best["probe_C"], errors="coerce"))
                         if best is not None and "probe_C" in best.index
                         and np.isfinite(pd.to_numeric(best["probe_C"], errors="coerce"))
@@ -4064,7 +4608,7 @@ def gate3_verdict(sweep: pd.DataFrame, cfg: Config, blocked: "dict | None" = Non
             "p0_neg_control_auroc": None, "p0_neg_control_dev": None,
             "p0_neg_control_tol": tol, "p0_neg_control_pass": False, "signal_ok": False,
             "passes": False,
-            "diagnosis": "blocked before fitting — dirty activations (Gate 3 pre-check)",
+            "diagnosis": "blocked before fitting - dirty activations (Gate 3 pre-check)",
         })
     json_write(PATHS["derived"] / "gate3.json", out)
     LOG.log("gate3", cells=len(out), passed=sum(v["passes"] for v in out.values()),
@@ -4326,16 +4870,21 @@ def internal_scores(sweep: pd.DataFrame, bank: dict, graded: pd.DataFrame,
     gate3 = gate3 or {}
     split_of = {t: {r["qid"]: r["split"] for r in bank[t]} for t in bank}
     skipped: dict[str, str] = {}
-    # Phase 4 makes gate3 per (cell, thinking_mode); until then the verdict is
-    # looked up by cell, and each (cell, mode) sweep slice picks its own layer.
+    # The internal signal is the PRE-GENERATION reading: the pre_think tap and the primary
+    # label. # Phase 4: H5 needs post_think scores too (a second `internal_*` column).
+    if "tap" in sweep.columns:
+        sweep = sweep[sweep["tap"] == "pre_think"]
+    if "primary" in sweep.columns:
+        sweep = sweep[sweep["primary"].astype(bool)]
     keys = ["cell", "thinking_mode"] if "thinking_mode" in sweep.columns else ["cell"]
-    for kv, g in sweep.groupby(keys):
+    for kv, g in (sweep.groupby(keys) if len(sweep) else []):
         cell = kv[0] if isinstance(kv, tuple) else kv
         mode = kv[1] if isinstance(kv, tuple) and len(kv) > 1 else "off"
-        verdict = gate3.get(cell)
+        gkey = gate3_key(cell, mode, "pre_think")
+        verdict = gate3.get(gkey)
         if cfg.GATE3_ENFORCE and not (verdict or {}).get("passes"):
             # A cell with no verdict at all is also not a cell that passed.
-            skipped[cell] = (verdict or {}).get("diagnosis", "no Gate 3 verdict for this cell")
+            skipped[gkey] = (verdict or {}).get("diagnosis", "no Gate 3 verdict for this cell")
             continue
         g = g[g["auroc_cal"].notna()]
         if not len(g):
@@ -4351,7 +4900,8 @@ def internal_scores(sweep: pd.DataFrame, bank: dict, graded: pd.DataFrame,
             continue
         splits = np.array([split_of[tier].get(q, "train") for q in qids])
         y, mask = probe_labels(model, tier, qids, graded, entropy, cfg,
-                               split_of=split_of.get(tier, {}), thinking_mode=mode)
+                               split_of=split_of.get(tier, {}), thinking_mode=mode,
+                               label=(str(best["label"]) if "label" in best.index else None))
         fin = np.isfinite(X).all(axis=1)
         tr = mask & fin & (splits == "train")
         if tr.sum() < 20 or len(np.unique(y[tr])) < 2:
@@ -4553,7 +5103,8 @@ def assemble_signals(bank: dict, graded: pd.DataFrame, entropy: pd.DataFrame,
     _g3_failed = {c for c, v in (gate3 or {}).items() if not v.get("passes")}
     base["internal_excluded_reason"] = np.where(
         base["internal_raw"].notna(), None,
-        np.where(base.apply(lambda r: cell_id(r["model"], r["tier"]) in _g3_failed, axis=1),
+        np.where(base.apply(lambda r: gate3_key(cell_id(r["model"], r["tier"]), r.get("thinking_mode", "off"),
+                                                "pre_think") in _g3_failed, axis=1),
                  "gate3_failed", "no_probe_score"))
     base["internal_excluded"] = base["internal_raw"].isna()
     LOG.log("verbal_preflight", excluded_cells=sum(
@@ -5198,6 +5749,8 @@ def gate3_filter_sweep(sweep: pd.DataFrame, gate3: "dict | None", cfg: Config
     result computed from activations the tap is known to have read wrongly is
     the original defect wearing a different figure.
     """
+    # One curve per cell: pre_think, primary label, thinking off (what v3 had).
+    sweep = default_probe_view(sweep)
     if not len(sweep) or not cfg.GATE3_ENFORCE:
         return sweep, []
     if not gate3:
@@ -5209,8 +5762,9 @@ def gate3_filter_sweep(sweep: pd.DataFrame, gate3: "dict | None", cfg: Config
             "gate3_filter_sweep: GATE3_ENFORCE is on but no Gate 3 verdict was supplied. "
             "Pass gate3=gate3_verdict(...), or set GATE3_ENFORCE=False deliberately.")
     ok = {c for c, v in gate3.items() if v.get("passes")}
-    excluded = sorted(set(sweep["cell"]) - ok)
-    return sweep[sweep["cell"].isin(ok)].copy(), excluded
+    keys = pd.Series(_sweep_keys(sweep), index=sweep.index)
+    excluded = sorted(set(keys) - ok)
+    return sweep[keys.isin(ok)].copy(), excluded
 
 
 def test_h4_depth(sweep: pd.DataFrame, cfg: Config, gate3: "dict | None" = None) -> dict:
@@ -5222,8 +5776,11 @@ def test_h4_depth(sweep: pd.DataFrame, cfg: Config, gate3: "dict | None" = None)
                 "reason": ("every cell failed Gate 3" if excluded else "no probe sweep")}
     onsets = []
     rule = getattr(cfg, "H4_ONSET_RULE", "two_consecutive")
+    # `sweep` is already the default view (pre_think, primary label, thinking off).
+    # # Phase 4: H5 will need the post_think curves; they are in the unfiltered sweep.
     for (model, tier), g in sweep.groupby(["model", "tier"]):
         g = g.sort_values("layer_pct").reset_index(drop=True)
+        onset_row = None
         onset_val = np.nan
         reached = False
         n_pts = len(g)
@@ -5231,16 +5788,21 @@ def test_h4_depth(sweep: pd.DataFrame, cfg: Config, gate3: "dict | None" = None)
             for idx in range(n_pts - 1):
                 if g.loc[idx, "auroc_cal"] >= cfg.AUROC_GATE and g.loc[idx + 1, "auroc_cal"] >= cfg.AUROC_GATE:
                     onset_val = float(g.loc[idx, "layer_pct"])
+                    onset_row = g.loc[idx]
                     reached = True
                     break
         else:
             hit = g[g["auroc_cal"] >= cfg.AUROC_GATE]
             if len(hit):
                 onset_val = float(hit["layer_pct"].iloc[0])
+                onset_row = hit.iloc[0]
                 reached = True
         onsets.append(dict(model=model, tier=tier, family=TIER_SPECS[tier]["family"],
                            params_b=MODEL_SPECS[model]["params_b"],
                            onset=onset_val,
+                           tap=(str(g["tap"].iloc[0]) if "tap" in g.columns else "pre_think"),
+                           onset_layer_type=(onset_row["layer_type"] if onset_row is not None
+                                             and "layer_type" in onset_row.index else None),
                            reached=reached,
                            asymptote=float(g["auroc_cal"].max())))
     odf = pd.DataFrame(onsets)
@@ -6695,6 +7257,7 @@ def run_generation_stages_for_model(model: str, bank: dict, committed: set[str],
     sub = replace(cfg, ONLY_TIERS=tuple(tiers)) if tiers else cfg
     gen_needed = any(st in cfg.STAGES for st in ("pilot", "verbal", "forced", "sample"))
     lm = None
+    ex_lm = None
     try:
         if gen_needed:
             lm = load_model(model, cfg)                    # cfg.GEN_BACKEND
@@ -6711,16 +7274,19 @@ def run_generation_stages_for_model(model: str, bank: dict, committed: set[str],
             if "sample" in cfg.STAGES:
                 timed("sample", model, stage_sample, lm, bank, sub, committed, mode, thinking_mode=mode)
             if "extract" in cfg.STAGES:
-                # Phase 3b loads its own HF model; never reuse a vLLM engine here.
-                timed("extract", model, stage_extract,
-                      lm if getattr(lm, "backend", None) == "hf" else None,
-                      bank, sub, committed, mode, thinking_mode=mode)
+                # HF prefill only (spec §3): reuse an HF model if generation loaded one,
+                # otherwise load one HF model for all thinking modes. Never a vLLM engine.
+                if ex_lm is None:
+                    ex_lm = lm if getattr(lm, "backend", None) == "hf" else load_model(model, cfg, backend="hf")
+                timed("extract", model, stage_extract, ex_lm, bank, sub, committed, mode, thinking_mode=mode)
     except Exception as exc:                              # noqa: BLE001
         LOG.log("model_failed", model=model, error=f"{type(exc).__name__}: {exc}")
         raise
     finally:
         # GPU memory is always cleared here; disk is only reclaimed when the
         # caller says this was the model's final pass.
+        if ex_lm is not None and ex_lm is not lm:
+            free_model(ex_lm, cfg, purge=purge and lm is None)
         free_model(lm, cfg, purge=purge)
 
 
@@ -6891,6 +7457,7 @@ def run_pipeline(cfg: Config, judge_cfg: JudgeConfig) -> dict:
     sweep = stage_probe(bank, graded, entropy, commitments, cfg) if "probe" in cfg.STAGES else \
         (pd.read_parquet(PATHS["derived"] / "probe_sweep.parquet")
          if (PATHS["derived"] / "probe_sweep.parquet").exists() else pd.DataFrame())
+    stage_gate5_identity(cfg, commitments) if "probe" in cfg.STAGES else None
     # Only trust the blocked-cell list when the probe stage actually produced
     # it this run; on a stats-only rerun the file on disk describes a different
     # set of activations.

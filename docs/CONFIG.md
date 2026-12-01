@@ -288,7 +288,11 @@ rate within a tier and compares signals inside a bin, and
 |---|---|---|
 | `PERCENTILES` | `(0, 5, 10, …, 100)` (21 taps) | Depth taps. `0` = embedding output, `100` = final block. The `prod500` baseline used `(0, 25, 50, 75, 100)`; the 21-tap grid is the `prod500_5pct` sweep. |
 | `H4_ONSET_RULE` | `"two_consecutive"` | H4 depth onset = first percentile `p` where AUROC ≥ 0.65 at both `p` and the next tap. `single_point` restores the pre-sweep rule. |
-| `PROBE_LABEL` | `"entropy"` | `entropy` = median-split semantic entropy (the Semantic Entropy Probes formulation, PLAN §6·5); `correct` = ground truth, retained as a **supervised reference mode**. |
+| `PROBE_LABELS` | `{"pre_think": ("entropy", "sample_majority_correct"), "post_think": ("trace_correct", "entropy")}` | Labels probed per tap (PLAN_v4 §5.2). The FIRST is the **primary** (`primary=True` in `probe_sweep`; drives H4 onsets, Gate 3 and `internal_scores`), the rest are secondary rows with their own `label`. `entropy` = median split of `confidence_behavioral` (train-split median; on a >50%-unanimous cell this is "unanimous vs not", and `pct_unanimous` is stored per cell in `derived/pct_unanimous.json` and as a `probe_sweep` column); `sample_majority_correct` = at least half of the N graded SAMPLE rows correct; `trace_correct` = correctness of sample[0] (the graded `EXTRACT` row with `source="sample0"`). A dict, so it round-trips through `CONFIDENCE_CFG_JSON` with tuples restored. |
+| `PROBE_MIN_CLASS_TRAIN` / `PROBE_MIN_CLASS_EVAL` | `10` / `5` | Class-balance guard (PLAN_v4 §5.3): a (cell, tap, label) is fitted only when `min(n_pos, n_neg)` is >= 10 on train and >= 5 on calibration and test. Skipped ones are logged `probe_skipped_class_imbalance` and listed, with counts, in `derived/probe_skipped.json`. |
+| `EXTRACT_MAX_LEN` | `8192` | `--phase extract`: longest prefill (prompt + thinking up to the close token). Longer sequences RAISE `RuntimeError` naming the qid and model; nothing is ever truncated (right truncation would drop the close token). |
+| `EXTRACT_BATCH_TOKENS` | `16384` | Padded tokens per extraction prefill batch (rows x longest row); rows are batched by length. A CUDA OOM splits the batch. |
+| `PROBE_LABEL` | `"entropy"` | LEGACY single label, used only when `PROBE_LABELS` has no entry for the tap. `entropy` = median-split semantic entropy (the Semantic Entropy Probes formulation, PLAN §6·5); `correct` = ground truth, retained as a **supervised reference mode**. |
 
 `PROBE_LABEL` defaulted to `"correct"` before the audit. That made the probe a
 second supervised accuracy predictor, so the "three-signal comparison" raced
@@ -310,7 +314,7 @@ AUROC.
 | `PROBE_C_GRID` | `(0.01, 0.1, 1.0, 10.0)` | Regularisation strengths searched by `select_probe_C`. |
 | `PROBE_C_SELECT` | `True` | Pick `C` by 3-fold CV **inside the training split**, ties broken toward the **smaller** C. `False` restores the fixed `C=1.0`. |
 | `GATE3_ENFORCE` | `True` | Block probe fitting on cells with non-finite activations, rather than fitting and noting it afterwards. |
-| `P0_NEG_CONTROL_TOL` | `0.10` | Gate 3 fails a cell when \|AUROC(p0) − 0.5\| exceeds this. |
+| `P0_NEG_CONTROL_TOL` | `0.10` | Gate 3 fails a cell when \|AUROC(p0) − 0.5\| exceeds this. Evaluated **per tap** (blocking on both); Gate 3 verdicts are keyed `cell` (thinking off, pre_think), `cell__on`, `cell::post_think`, `cell__on::post_think`. |
 
 `PROBE_C_GRID` was declared and never read: every probe was fit at `C=1.0`,
 which on a ~3584-dimensional activation with a few hundred training rows is

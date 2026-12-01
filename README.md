@@ -22,7 +22,6 @@ docs/
   CONFIG.md                   every config knob, what it does, what it costs
 confidence_pipeline.py      the pipeline; source of truth (split into # %% cells)
 confidence_pipeline.ipynb   the runnable notebook, GENERATED from the .py
-run_fine_sweep.py           re-runs the probe stages with 21 depth taps (-> prod500_5pct)
 tools/
   sync_notebook.py            .py -> .ipynb converter
   tests/                      unit tests for the pipeline (run_all.py; CPU only)
@@ -94,8 +93,9 @@ is in sync with the `.py`. See [`tools/tests/README.md`](tools/tests/README.md).
 
 **Re-running the experiment** needs a GPU with enough memory for Qwen2.5-7B in
 bf16 (see *Hardware* below). Run `confidence_pipeline.ipynb` for the
-pre-registered five-tap run, then `python run_fine_sweep.py` for the 21-tap
-follow-up.
+pre-registered five-tap run (the 21-tap `prod500_5pct` follow-up lives with
+`run_fine_sweep.py` on the `prod500` branch; the reasoning extension extracts
+all 21 taps at both positions in one pass, `--phase extract`).
 
 **Process model (vLLM backend).** With `GEN_BACKEND="vllm"` (Linux GPU only),
 `python confidence_pipeline.py` runs each phase (`data`, `gen`, `extract`,
@@ -251,8 +251,11 @@ Everything lands under `<OUTPUT_ROOT>/<RUN_NAME>/`:
 ```
 data/         question_bank.json + manifest
 raw/          {stage}/{model}/{thinking_mode}/{tier}.jsonl   <- every generation, resumable (prod500: no {thinking_mode})
-activations/  {model}__{tier}__{thinking_mode}.npz            <- one tap per PERCENTILES entry, float32 (prod500: {model}__{tier}.npz)
-              + .finiteness.json             <- Gate 3 pre-check
+activations/  {model}__{tier}__{thinking_mode}__{tap}.npz     <- tap = pre_think | post_think; qids + one p{pct} array
+              .finiteness.json               <- Gate 3 pre-check       per PERCENTILES entry, float32
+              .meta.json                     <- per-row positions, forced_close, unexpected_thought_block,
+                                                layer_types per percentile, qids omitted for this tap
+                                                (prod500: {model}__{tier}.npz, last prompt token only)
 derived/      graded · entropy · probe_sweep · signals · quadrants
               h0_gate2 · h1_calibration · h2_quadrants · h3_model_delta
               h4_depth · gate3 · bucket_mapping · compute_ledger
