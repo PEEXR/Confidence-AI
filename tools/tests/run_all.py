@@ -23,6 +23,8 @@ TESTS = [
     ("test_dual_tap.py", "reasoning extension Phase 3b - VLM decoder resolution, dual-tap positions + extraction, per-tap labels/guards/p0, Gate 5.1"),
     ("test_analysis_modes.py", "reasoning extension Phase 4a - analysis keyed on (model, tier, thinking_mode), H1 complete-case, H3 pairs, contamination flag, regression covariates"),
     ("test_h5.py", "reasoning extension Phase 4b - H5 thinking effect (paired cluster bootstrap, Holm, sensitivities), H4 on post_think, fig7/fig8, t15-t17, Gate 5 block, repetition-loop heuristic"),
+    ("test_integration_fixes.py", "first end-to-end CPU run - EXTRA_MODEL_SPECS handshake to child processes, SMOKE entropy minimum"),
+    ("test_5a_tools.py", "reasoning extension Phase 5A - GPU tooling CPU logic: bench projection arithmetic, parity metrics + boundaries, CLI/worker commands"),
 ]
 fails = []
 

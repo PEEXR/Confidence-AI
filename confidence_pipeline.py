@@ -436,6 +436,11 @@ class Config:
     SKIP_MODELS: tuple[str, ...] = ()
     ONLY_TIERS: tuple[str, ...] = ()
     SKIP_TIERS: tuple[str, ...] = ()
+    # Extra registry entries (key -> spec dict, same schema as MODEL_SPECS), merged into
+    # MODEL_SPECS right after CFG is finalised (`register_extra_models`). It travels in
+    # CONFIDENCE_CFG_JSON, so a child process sees the same registry as its parent. For
+    # integration tests with a local tiny checkpoint; empty in every real run.
+    EXTRA_MODEL_SPECS: dict = field(default_factory=dict)
 
     # ------------------------------------------------- question budgets ---
     N_PILOT: int = 100                  # PLAN §3 pilot size
@@ -690,6 +695,13 @@ def cfg_from_json(payload: str) -> Config:
     return Config(**{k: _restore(k, v) for k, v in raw.items()})
 
 
+def register_extra_models(cfg: Config) -> Config:
+    """Merge `cfg.EXTRA_MODEL_SPECS` into the module-level MODEL_SPECS (idempotent)."""
+    for k, spec in (cfg.EXTRA_MODEL_SPECS or {}).items():
+        MODEL_SPECS[k] = dict(spec)
+    return cfg
+
+
 def _in_ipython() -> bool:
     try:
         from IPython import get_ipython
@@ -739,7 +751,7 @@ SMOKE = False
 CFG = replace(
     _BASE_CFG,
     RUN_NAME="smoke", N_PILOT=5, N_PER_CELL=5, N_AGREEMENT=5, N_MANUAL_CHECK=5,
-    N_SAMPLES=3, N_BOOTSTRAP=200,
+    N_SAMPLES=3, ENTROPY_MIN_VALID=2, N_BOOTSTRAP=200,
     ONLY_MODELS=("qwen3.5-0.8b",),
     COMMIT_CELLS_OUTSIDE_BAND=True,
     USE_NLI_FALLBACK=False,
@@ -775,6 +787,7 @@ CFG = replace(
 # the entry point and not a notebook kernel.
 CFG = apply_runtime_overrides(
     CFG, argv=(sys.argv[1:] if (__name__ == "__main__" and not _in_ipython()) else None))
+register_extra_models(CFG)
 IS_CHILD = bool(os.environ.get("CONFIDENCE_CHILD"))
 
 print(f"config hash   : {CFG.hash()}")
