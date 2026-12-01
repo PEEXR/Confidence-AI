@@ -34,6 +34,9 @@ class Cfg:
     ECE_BINS=10; MURPHY_BINS=10; GATE1_AGREEMENT=0.95; HLR_METHOD="auto"
     PROBE_C_GRID=(0.01,0.1,1.0,10.0); PROBE_C_SELECT=True; PROBE_MAX_ITER=500
     AUROC_GATE=0.65; SURFACE_BASELINE=True; P0_NEG_CONTROL_TOL=0.10; GATE3_ENFORCE=True
+    MIN_DISTINCT_VERBAL=3
+    # H3 now loops over cfg.H3_PAIRS; this file's fixtures are the synthetic Qwen2.5-7B pair.
+    H3_PAIRS=(("qwen2.5-7b-base", "qwen2.5-7b-instruct"),)
 cfg = Cfg()
 
 # ---------------- synthetic signals -------------------------------------

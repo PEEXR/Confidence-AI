@@ -152,7 +152,7 @@ seeds per request.
 
 **Process model.** vLLM and HF transformers (and the DeBERTa NLI grader) never share a process, and a process builds at most one vLLM engine. The parent hands its whole `CFG` to each child as JSON in `CONFIDENCE_CFG_JSON`; the child also takes `--phase` / `--only-models`. In a notebook the `.py` must exist in the working directory (clone the repo or upload it). `GREEDY_TEMPERATURE` was removed: there is no EXTRACT generation (PLAN_v4 §3.2); `sample[0]` is the traced run and its graded row is re-emitted as `variant="EXTRACT"`, `source="sample0"`.
 
-| `H3_PAIRS` | `(("gemma4-12b-pt","gemma4-12b-it"), ("gemma4-31b-pt","gemma4-31b-it"))` | (base, instruct) pairs for H3, evaluated on `thinking_mode == "off"`. Phase 4 wires the analysis to it. |
+| `H3_PAIRS` | `(("gemma4-12b-pt","gemma4-12b-it"), ("gemma4-31b-pt","gemma4-31b-it"))` | (base, instruct) pairs for H3, evaluated on `thinking_mode == "off"`. `test_h3_base_vs_instruct` and Fig. 3 loop over it (one panel per pair); a pair with an absent model or a failed Gate 4 Format-B check is reported "untestable" with its reason. |
 
 Per-model thinking metadata lives in `MODEL_SPECS` (CELL 2): `loader`
 (`image_text_to_text`), `decoder_attr` (`model.language_model`), `arch_family`,
@@ -277,7 +277,9 @@ the selection ran on a noisy n=100 pilot whose estimate for one cell moved
 0.74 → 0.58 between runs (AUDIT finding 9).
 
 The control is kept and the deletion dropped. `in_band` and `pilot_accuracy`
-travel with every signal row, and the base rate is now held fixed two ways:
+travel with every signal row (per **thinking mode** since Phase 4: commitment is still
+decided once per model x tier, but each mode's pilot accuracy and `in_band` are recorded
+under `cell_commitments.json[cell].modes` and merged per (model, tier, thinking_mode)), and the base rate is now held fixed two ways:
 `difficulty_matched_view` bins questions by their **cross-model** correctness
 rate within a tier and compares signals inside a bin, and
 `hierarchical_regression` carries a random intercept for the model × tier cell.

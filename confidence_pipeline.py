@@ -1024,6 +1024,86 @@ def cell_id(model: str, tier: str) -> str:
     return f"{model}__{tier}"
 
 
+# --- (model, tier, thinking_mode) conventions (reasoning extension, Phase 4) ----------
+# Every analysis frame carries a `thinking_mode` column ("off" | "on"); the unit of
+# analysis is the (model, tier, thinking_mode) cell. `cell_key` is the string form and
+# is deliberately IDENTICAL to `gate3_key(cell_id(...), mode)`: thinking off keeps the
+# v3 key ("model__tier"), so v3-shaped artefacts and tests still resolve; other modes
+# get a "__<mode>" suffix. `cell_id(model, tier)` stays the (model, tier) commitment key.
+def cell_key(model: str, tier: str, thinking_mode: str = "off") -> str:
+    base = cell_id(model, tier)
+    return base if (thinking_mode or "off") == "off" else f"{base}__{thinking_mode}"
+
+
+def mode_suffix(thinking_mode: str) -> str:
+    """File-name suffix of a per-mode artefact: "" for off (v3 names), "__on" otherwise."""
+    return "" if (thinking_mode or "off") == "off" else f"__{thinking_mode}"
+
+
+def modes_of(df: "pd.DataFrame | None") -> list[str]:
+    """Thinking modes present in a frame, "off" first. A frame with no `thinking_mode`
+    column (v3-shaped data, synthetic fixtures) is a single "off" frame."""
+    if df is None or not len(df) or "thinking_mode" not in df.columns:
+        return ["off"]
+    ms = [str(m) for m in pd.unique(df["thinking_mode"].dropna())]
+    return sorted(ms, key=lambda m: (m != "off", m)) or ["off"]
+
+
+def mode_view(df: pd.DataFrame, thinking_mode: str) -> pd.DataFrame:
+    if "thinking_mode" not in df.columns:
+        return df
+    return df[df["thinking_mode"] == thinking_mode]
+
+
+def run_per_mode_sweep(fn: Callable, sweep: pd.DataFrame, modes: list[str], *args, **kw) -> dict:
+    """`run_per_mode` for the probe sweep: each mode is selected INSIDE `fn` (by
+    `default_probe_view`, which also picks the tap and primary label), so the full sweep is
+    passed through and only `thinking_mode` varies."""
+    results = {m: fn(sweep, *args, thinking_mode=m, **kw) for m in modes}
+    primary = results["off"] if "off" in results else next(iter(results.values()))
+    out = dict(primary)
+    out["by_mode"] = results
+    out["thinking_modes"] = list(results)
+    return out
+
+
+def run_per_mode(fn: Callable, frame: pd.DataFrame, *args, **kw) -> dict:
+    """Evaluate a per-mode analysis `fn(frame_for_one_mode, *args, thinking_mode=m, **kw)`
+    for every mode present. The returned dict is the thinking-OFF result (the v3-shaped
+    keys, so existing consumers keep working) with every mode's result under `by_mode`."""
+    results = {m: fn(mode_view(frame, m), *args, thinking_mode=m, **kw) for m in modes_of(frame)}
+    primary = results["off"] if "off" in results else next(iter(results.values()))
+    out = dict(primary)
+    out["by_mode"] = results
+    out["thinking_modes"] = list(results)
+    return out
+
+
+def short_model_name(model: str) -> str:
+    """Display name for figures / tables: "qwen3.5-27b" -> "Q3.5-27B",
+    "gemma4-31b-it" -> "G4-31B-IT". Anything unrecognised is returned unchanged."""
+    m = re.fullmatch(r"qwen(\d+(?:\.\d+)?)-(.+)", str(model))
+    if m:
+        return f"Q{m.group(1)}-{m.group(2).upper()}"
+    m = re.fullmatch(r"gemma(\d+)-(.+)", str(model))
+    if m:
+        return f"G{m.group(1)}-{m.group(2).upper()}"
+    return str(model)
+
+
+def item_post_cutoff(train_cutoff: "str | None", aime_year: "int | float | None"):
+    """Is an AIME item newer than the model's training cutoff? AIME I/II are held in
+    February, so the item is post-cutoff iff Feb of `aime_year` is after the cutoff month.
+    True / False, or NaN when either the cutoff ("YYYY-MM") or the year is unknown."""
+    try:
+        if train_cutoff is None or aime_year is None or not np.isfinite(float(aime_year)):
+            return np.nan
+        cy, cm = (int(x) for x in str(train_cutoff).split("-")[:2])
+        return bool((int(aime_year), 2) > (cy, cm))
+    except (TypeError, ValueError):
+        return np.nan
+
+
 def free_cuda() -> None:
     """The 'clear GPU memory' contract — called after every model finishes."""
     gc.collect()
@@ -3574,46 +3654,70 @@ def stage_extract(lm: "LoadedModel | VLLMModel | None", bank: dict, cfg: Config,
     return out
 
 
+def band_for_mode(commitments: "dict | None", model: str, tier: str, thinking_mode: str = "off") -> dict:
+    """{"in_band": bool|None, "accuracy": float|nan} of one (model, tier, thinking_mode) pilot.
+
+    Reads the per-mode record when the verdict has one. A legacy verdict (no `modes`, e.g.
+    prod500) describes the mode it was `decided_on_mode` (default "off") only; any other
+    mode is UNKNOWN (None / NaN), never silently the off value."""
+    v = (commitments or {}).get(cell_id(model, tier)) or {}
+    modes = v.get("modes")
+    if modes:
+        m = modes.get(thinking_mode)
+        return ({"in_band": m.get("in_band"), "accuracy": float(m.get("accuracy", np.nan))}
+                if m else {"in_band": None, "accuracy": float("nan")})
+    if v and v.get("decided_on_mode", "off") == thinking_mode:
+        return {"in_band": v.get("in_band", None), "accuracy": float(v.get("accuracy", np.nan))}
+    return {"in_band": None, "accuracy": float("nan")}
+
+
 def evaluate_band_gate(bank: dict, cfg: Config, nli: "NLIGrader | None") -> dict:
     """Grade the pilot and decide cell commitment (PLAN §3, §10 — a ragged grid
     is the planned outcome, not a failure)."""
     verdicts = {}
     for model in cfg.active_models():
         for tier in cfg.active_tiers():
-            # The cell id is (model, tier), so ONE verdict per cell: it is
-            # decided on the first configured thinking mode that has a pilot
-            # (thinking_modes_for order, i.e. "off" first), so both modes of a
-            # cell are committed together. The other modes' pilot accuracy is
-            # recorded under `by_mode` for the record. Phase 4 may revisit.
+            # Commitment is per (model, tier): ONE verdict decides whether the cell runs,
+            # taken on the first configured thinking mode that has a pilot (thinking_modes_for
+            # order, i.e. "off" first), so both modes of a cell are committed together.
+            # The `in_band` COVARIATE, however, is per thinking mode (Phase 4): thinking
+            # changes accuracy, so the base-rate control has to be measured per mode. Each
+            # mode's pilot accuracy / in_band / parse rate is recorded under `modes`;
+            # `band_for_mode` reads it. The top-level accuracy/in_band keys stay the
+            # deciding mode's, so v3-shaped consumers (fig5, the report) keep working.
             modes = [m for m in cfg.thinking_modes_for(model)
                      if jsonl_read(raw_path("pilot", model, tier, m))]
             if not modes:
                 continue
-            recs = jsonl_read(raw_path("pilot", model, tier, modes[0]))
-            by_mode = {}
-            for m_ in modes[1:]:
-                rr = jsonl_read(raw_path("pilot", model, tier, m_))
-                by_mode[m_] = round(float(np.mean([r["parse_ok"] for r in rr])), 4) if rr else None
             gold = {r["qid"]: r for r in bank[tier]}
-            n_ok, n_tot = 0, 0
-            for r in recs:
-                q = gold.get(r["qid"])
-                if q is None:
-                    continue
-                p = r["parsed"] if isinstance(r["parsed"], dict) else r["parsed"][0]
-                g = grade_answer(p.get("answer"), q["answers"], q["answer_form"], cfg, nli, q["question"])
-                n_ok += int(g["correct"])
-                n_tot += 1
-            acc = n_ok / n_tot if n_tot else 0.0
             lo, hi = cfg.ACCURACY_BAND
-            in_band = lo <= acc <= hi
+            per_mode: dict[str, dict] = {}
+            for m_ in modes:
+                rr = jsonl_read(raw_path("pilot", model, tier, m_))
+                n_ok_, n_tot_ = 0, 0
+                for r in rr:
+                    q = gold.get(r["qid"])
+                    if q is None:
+                        continue
+                    p = r["parsed"] if isinstance(r["parsed"], dict) else r["parsed"][0]
+                    g = grade_answer(p.get("answer"), q["answers"], q["answer_form"], cfg, nli, q["question"])
+                    n_ok_ += int(g["correct"])
+                    n_tot_ += 1
+                acc_ = n_ok_ / n_tot_ if n_tot_ else 0.0
+                per_mode[m_] = {"n": n_tot_, "accuracy": round(acc_, 4),
+                                "in_band": bool(lo <= acc_ <= hi),
+                                "parse_rate": round(float(np.mean([r["parse_ok"] for r in rr])), 4) if rr else None}
+            decided = per_mode[modes[0]]
+            acc, n_tot, in_band = decided["accuracy"], decided["n"], decided["in_band"]
             committed = bool(in_band or cfg.COMMIT_CELLS_OUTSIDE_BAND)
             verdicts[cell_id(model, tier)] = {
                 "model": model, "tier": tier, "n": n_tot, "accuracy": round(acc, 4),
                 "band": [lo, hi], "in_band": in_band, "committed": committed,
                 "pilot_accuracy": round(acc, 4),
-                "parse_rate": round(float(np.mean([r["parse_ok"] for r in recs])), 4),
-                "decided_on_mode": modes[0], "other_modes_parse_rate": by_mode,
+                "parse_rate": decided["parse_rate"],
+                "decided_on_mode": modes[0],
+                "modes": per_mode,
+                "other_modes_parse_rate": {m_: per_mode[m_]["parse_rate"] for m_ in modes[1:]},
             }
     # Merge, not overwrite: the band gate runs once per model in its own child
     # process (vLLM backend), and each sees only its own model's pilot.
@@ -4076,20 +4180,20 @@ def _sweep_keys(sweep: pd.DataFrame) -> list[str]:
     return [gate3_key(c, m, t) for c, m, t in zip(sweep["cell"], modes, taps)]
 
 
-def default_probe_view(sweep: pd.DataFrame) -> pd.DataFrame:
-    """One curve per cell: `tap == "pre_think"` and the PRIMARY label, thinking off.
-    This is what v3 had, so H4 and the depth figure stay comparable to prod500.
-    # Phase 4: H5 (thinking effect) must read `tap == "post_think"` rows and the
-    # thinking-on curves from the full sweep instead of this view."""
+def default_probe_view(sweep: pd.DataFrame, thinking_mode: str = "off",
+                       tap: str = "pre_think") -> pd.DataFrame:
+    """One curve per cell: `tap == "pre_think"` and the PRIMARY label, for one thinking mode
+    (default off, which is what v3 had, so H4 and the depth figure stay comparable to prod500).
+    # Phase 4b: H5 (thinking effect) reads `tap="post_think"` rows through this same view."""
     if not len(sweep):
         return sweep
     keep = np.ones(len(sweep), dtype=bool)
     if "tap" in sweep.columns:
-        keep &= (sweep["tap"] == "pre_think").to_numpy()
+        keep &= (sweep["tap"] == tap).to_numpy()
     if "primary" in sweep.columns:
         keep &= sweep["primary"].astype(bool).to_numpy()
     if "thinking_mode" in sweep.columns:
-        keep &= (sweep["thinking_mode"] == "off").to_numpy()
+        keep &= (sweep["thinking_mode"] == thinking_mode).to_numpy()
     return sweep[keep].copy()
 
 
@@ -4784,13 +4888,23 @@ def quadrant_label(key: str) -> str:
     return QUADRANT_LABELS.get(key, key)
 
 
+def _with_mode(df: pd.DataFrame) -> pd.DataFrame:
+    """A frame without a `thinking_mode` column is a v3-shaped (thinking-off) frame."""
+    if "thinking_mode" in df.columns:
+        return df
+    return df.assign(thinking_mode="off")
+
+
 def empirical_bucket_map(graded: pd.DataFrame, cfg: Config) -> dict:
     """PLAN §4 / §14.3 manipulation check: bucket -> probability comes from the
     ACTUAL accuracy of answers placed in that bucket, never hand-assigned.
     Fit on the calibration split only."""
+    graded = _with_mode(graded)
     sub = graded[(graded.variant == "B") & graded.bucket.notna() & (graded.split == "calibration")]
     out: dict[str, dict] = {}
-    for (model, tier), g in sub.groupby(["model", "tier"]):
+    # One map per (model, tier, thinking_mode): a thinking-on model may use the buckets
+    # differently, and its calibration split must not be pooled with the off pass.
+    for (model, tier, mode), g in sub.groupby(["model", "tier", "thinking_mode"]):
         m = {}
         for b in BUCKETS:
             gb = g[g.bucket == b]
@@ -4801,7 +4915,7 @@ def empirical_bucket_map(graded: pd.DataFrame, cfg: Config) -> dict:
             if not np.isfinite(m[b]["p"]):
                 m[b]["p"] = pooled
                 m[b]["imputed"] = True
-        out[cell_id(model, tier)] = m
+        out[cell_key(model, tier, mode)] = m
     json_write(PATHS["derived"] / "bucket_mapping.json", out)
     return out
 
@@ -4809,9 +4923,10 @@ def empirical_bucket_map(graded: pd.DataFrame, cfg: Config) -> dict:
 def verbal_scores(graded: pd.DataFrame, bmap: dict, cfg: Config) -> pd.DataFrame:
     """Convert each format to a common 0–1 scale (PLAN §4 agreement check §2)."""
     rows = []
+    graded = _with_mode(graded)
     g = graded[graded.variant.isin(["A", "B", "C"]) & (graded.sample_idx == 0)]
     for r in g.itertuples():
-        cid = cell_id(r.model, r.tier)
+        cid = cell_key(r.model, r.tier, r.thinking_mode)
         if r.variant == "A":
             # The model's own stated number, parsed /100 upstream. Clipped, not
             # remapped: this is the canonical label-free verbal axis.
@@ -4830,12 +4945,14 @@ def verbal_scores(graded: pd.DataFrame, bmap: dict, cfg: Config) -> pd.DataFrame
                 v = np.nan
         except (TypeError, ValueError):
             v = np.nan
-        rows.append(dict(model=r.model, tier=r.tier, qid=r.qid, split=r.split,
+        rows.append(dict(model=r.model, tier=r.tier, thinking_mode=r.thinking_mode,
+                         qid=r.qid, split=r.split,
                          is_agreement=r.is_agreement, variant=r.variant, verbal_raw=v,
                          correct=int(r.correct), decision=r.decision, bucket=r.bucket))
         if r.variant == "B":
             # Same utterance, label-free reading (PLAN §4·4 / AUDIT finding 2).
-            rows.append(dict(model=r.model, tier=r.tier, qid=r.qid, split=r.split,
+            rows.append(dict(model=r.model, tier=r.tier, thinking_mode=r.thinking_mode,
+                             qid=r.qid, split=r.split,
                              is_agreement=r.is_agreement, variant="Bfix",
                              verbal_raw=float(BUCKET_FIXED_VALUES[r.bucket]) if r.bucket in BUCKET_FIXED_VALUES
                                         else np.nan,
@@ -4932,15 +5049,41 @@ def internal_scores(sweep: pd.DataFrame, bank: dict, graded: pd.DataFrame,
     return pd.DataFrame(rows)
 
 
+def load_trace_meta(cfg: Config) -> pd.DataFrame:
+    """sample[0]'s `thinking_tokens` and `forced_close` per (model, tier, thinking_mode, qid),
+    read from the raw SAMPLE records (the traced run IS sample[0], PLAN_v4 §3.2). Feeds the
+    regression covariates of `hierarchical_regression`; empty when no sample stage ran."""
+    rows = []
+    for model in cfg.active_models():
+        for mode in cfg.thinking_modes_for(model):
+            for tier in cfg.active_tiers():
+                for r in jsonl_read(raw_path("sample", model, tier, mode)):
+                    tt = _first(r.get("thinking_tokens"))
+                    rows.append(dict(model=model, tier=tier, thinking_mode=mode, qid=r["qid"],
+                                     thinking_tokens=(float(tt) if tt is not None else np.nan),
+                                     forced_close=float(bool(_first(r.get("forced_close", False))))))
+    return pd.DataFrame(rows)
+
+
 def assemble_signals(bank: dict, graded: pd.DataFrame, entropy: pd.DataFrame,
                      sweep: pd.DataFrame, committed: dict, cfg: Config,
-                     gate3: "dict | None" = None) -> tuple[pd.DataFrame, dict]:
-    """Wide table: one row per (model, tier, qid) carrying raw + calibrated
-    values for all three signals, plus ground truth. Calibrators fit on the
-    calibration split, applied to test (PLAN §8·1–2)."""
+                     gate3: "dict | None" = None,
+                     trace_meta: "pd.DataFrame | None" = None) -> tuple[pd.DataFrame, dict]:
+    """Wide table: one row per (model, tier, thinking_mode, qid) carrying raw + calibrated
+    values for all three signals, plus ground truth. Calibrators are fit PER
+    (model, tier, thinking_mode) on the calibration split, applied to test (PLAN §8·1–2).
+
+    `trace_meta` (optional; `load_trace_meta`) carries `thinking_tokens` / `forced_close`
+    of sample[0] per (model, tier, thinking_mode, qid) for the regression covariates."""
+    graded = _with_mode(graded)
+    if len(entropy):
+        entropy = _with_mode(entropy)
     bmap = empirical_bucket_map(graded, cfg)
     verbal = verbal_scores(graded, bmap, cfg)
     internal = internal_scores(sweep, bank, graded, entropy, committed, cfg, gate3=gate3)
+    if len(internal):
+        internal = _with_mode(internal)
+    KEYS = ["model", "tier", "thinking_mode", "qid"]
 
     # Canonical verbal format (PLAN §4·4), with the §8·6 pre-flight applied
     # BEFORE selection rather than after.
@@ -4994,7 +5137,10 @@ def assemble_signals(bank: dict, graded: pd.DataFrame, entropy: pd.DataFrame,
             ece={k: round(v["ece"], 4) for k, v in fmt_stats.items()},
             n_distinct={k: v["n_distinct"] for k, v in fmt_stats.items()})
 
-    v_can = verbal[verbal.variant == canonical][["model", "tier", "qid", "split", "verbal_raw", "correct"]]
+    # NOTE: the canonical format is chosen ONCE, pooled over thinking modes (the
+    # candidate stats above are mode-agnostic by design) so the verbal axis is the same
+    # measurement in both modes and the on/off contrast is not a format change.
+    v_can = verbal[verbal.variant == canonical][KEYS + ["split", "verbal_raw", "correct"]]
     base = v_can.copy()
 
     # ---- one ground truth for all three signals ------------------------
@@ -5006,21 +5152,21 @@ def assemble_signals(bank: dict, graded: pd.DataFrame, entropy: pd.DataFrame,
     gt_source = f"canonical_verbal({canonical})"
     if gt_variant != "canonical_verbal":
         gt_all = graded[(graded.variant == gt_variant) & (graded.sample_idx == 0)][
-            ["model", "tier", "qid", "correct"]]
+            KEYS + ["correct"]]
         # De-duplicating silently would turn a data-integrity conflict — the
         # same question graded two different ways — into an unrecorded coin
         # flip. Conflicts are counted and named before anything is dropped.
-        conflicts = (gt_all.groupby(["model", "tier", "qid"])["correct"].nunique()
+        conflicts = (gt_all.groupby(KEYS)["correct"].nunique()
                      .pipe(lambda x: x[x > 1]))
         if len(conflicts):
             LOG.log("ground_truth_conflicts", n=int(len(conflicts)),
                     examples=[list(map(str, k)) for k in list(conflicts.index)[:10]],
                     note=f"{gt_variant} grades the same question inconsistently; keeping the "
                          f"last row per key")
-        n_dupe = int(len(gt_all) - len(gt_all.drop_duplicates(subset=["model", "tier", "qid"])))
+        n_dupe = int(len(gt_all) - len(gt_all.drop_duplicates(subset=KEYS)))
         if n_dupe:
             LOG.log("ground_truth_duplicates", rows_dropped=n_dupe, variant=gt_variant)
-        gt = (gt_all.drop_duplicates(subset=["model", "tier", "qid"], keep="last")
+        gt = (gt_all.drop_duplicates(subset=KEYS, keep="last")
               .rename(columns={"correct": "correct_gt"}))
         if len(gt):
             n_before = len(base)
@@ -5028,7 +5174,7 @@ def assemble_signals(bank: dict, graded: pd.DataFrame, entropy: pd.DataFrame,
             # silently longer table: an unguarded left merge on a duplicated
             # (model, tier, qid) multiplies rows, and every per-cell mean and
             # bootstrap downstream would be computed over the inflated frame.
-            base = base.merge(gt, on=["model", "tier", "qid"], how="left", validate="m:1")
+            base = base.merge(gt, on=KEYS, how="left", validate="m:1")
             if len(base) != n_before:
                 raise RuntimeError(
                     f"ground-truth merge changed the row count {n_before} -> {len(base)}; "
@@ -5046,14 +5192,17 @@ def assemble_signals(bank: dict, graded: pd.DataFrame, entropy: pd.DataFrame,
             LOG.log("ground_truth_variant_missing", requested=gt_variant,
                     note="falling back to the canonical verbal pass's correctness")
     if len(entropy):
-        base = base.merge(entropy[["model", "tier", "qid", "confidence_behavioral", "n_clusters", "n_valid"]],
-                          on=["model", "tier", "qid"], how="left")
+        base = base.merge(entropy[KEYS + ["confidence_behavioral", "n_clusters", "n_valid"]],
+                          on=KEYS, how="left", validate="m:1")
     else:
         base["confidence_behavioral"] = np.nan
     base = base.rename(columns={"confidence_behavioral": "behavioral_raw"})
     if len(internal):
-        base = base.merge(internal[["model", "tier", "qid", "internal_raw", "best_layer_pct"]],
-                          on=["model", "tier", "qid"], how="left")
+        # The internal score is the pre_think PRIMARY probe of that thinking mode
+        # (pre_think activations are identical across modes for Qwen, but the label,
+        # hence the probe, is per mode).
+        base = base.merge(internal[KEYS + ["internal_raw", "best_layer_pct"]],
+                          on=KEYS, how="left", validate="m:1")
     else:
         base["internal_raw"] = np.nan
         base["best_layer_pct"] = np.nan
@@ -5062,8 +5211,10 @@ def assemble_signals(bank: dict, graded: pd.DataFrame, entropy: pd.DataFrame,
     cal_meta: dict[str, dict] = {}
     for sig in SIGNALS:
         base[f"{sig}_cal"] = np.nan
-    for (model, tier), g in base.groupby(["model", "tier"]):
-        cid = cell_id(model, tier)
+    cal_cells: dict[str, tuple] = {}
+    for (model, tier, mode), g in base.groupby(["model", "tier", "thinking_mode"]):
+        cid = cell_key(model, tier, mode)
+        cal_cells[cid] = (model, tier, mode)
         cal_meta[cid] = {}
         idx_cal = g.index[g.split == "calibration"]
         for sig in SIGNALS:
@@ -5088,8 +5239,8 @@ def assemble_signals(bank: dict, graded: pd.DataFrame, entropy: pd.DataFrame,
     for cid, meta_c in cal_meta.items():
         if not meta_c.get("verbal", {}).get("excluded"):
             continue
-        model_x, tier_x = cid.split("__")
-        mask = (base["model"] == model_x) & (base["tier"] == tier_x)
+        model_x, tier_x, mode_x = cal_cells[cid]
+        mask = (base["model"] == model_x) & (base["tier"] == tier_x) & (base["thinking_mode"] == mode_x)
         base.loc[mask, "verbal_cal"] = np.nan
         base.loc[mask, "verbal_raw"] = np.nan
         n_excl += int(mask.sum())
@@ -5129,14 +5280,40 @@ def assemble_signals(bank: dict, graded: pd.DataFrame, entropy: pd.DataFrame,
     # An unknown cell is UNKNOWN, not in-band. Defaulting to True would hand a
     # cell with no pilot record the same covariate value as one measured inside
     # the band.
-    base["in_band"] = base.apply(
-        lambda r: (committed.get(cell_id(r["model"], r["tier"])) or {}).get("in_band", None), axis=1)
+    # Per (model, tier, thinking_mode): the base rate moves with thinking, so the covariate
+    # is the mode's own pilot verdict (`band_for_mode`), not the deciding mode's.
+    _bands = {k: band_for_mode(committed, *k) for k in
+              base[["model", "tier", "thinking_mode"]].drop_duplicates().itertuples(index=False, name=None)}
+    base["in_band"] = [_bands[k]["in_band"] for k in zip(base["model"], base["tier"], base["thinking_mode"])]
     n_unknown = int(base["in_band"].isna().sum())
     if n_unknown:
         LOG.log("in_band_unknown", rows=n_unknown,
                 note="cells with no pilot record — in_band is NaN, not True")
-    base["pilot_accuracy"] = base.apply(
-        lambda r: float((committed.get(cell_id(r["model"], r["tier"])) or {}).get("accuracy", np.nan)), axis=1)
+    base["pilot_accuracy"] = [_bands[k]["accuracy"] for k in zip(base["model"], base["tier"], base["thinking_mode"])]
+
+    # ---- contamination flag + trace covariates (Phase 4) ------------------
+    # `aime_year` is the item's meta year (C4 only; NaN elsewhere). `is_post_cutoff` is a
+    # nullable boolean per (model, item): True/False when the model publishes a
+    # train_cutoff and the item has an aime_year, else NA.
+    _year = {(t, r["qid"]): (r.get("meta") or {}).get("aime_year")
+             for t in bank for r in bank[t]}
+    base["aime_year"] = [float(y) if y is not None else np.nan
+                         for y in (_year.get(k) for k in zip(base["tier"], base["qid"]))]
+    base["is_post_cutoff"] = pd.array(
+        [item_post_cutoff(MODEL_SPECS.get(m, {}).get("train_cutoff"), y)
+         for m, y in zip(base["model"], base["aime_year"])], dtype="boolean")
+    if trace_meta is not None and len(trace_meta):
+        tm = trace_meta[KEYS + ["thinking_tokens", "forced_close"]].drop_duplicates(subset=KEYS, keep="first")
+        n_before = len(base)
+        base = base.merge(tm, on=KEYS, how="left", validate="m:1")
+        assert len(base) == n_before
+    else:
+        base["thinking_tokens"] = np.nan
+        base["forced_close"] = np.nan
+    # thinking off has no trace: 0 tokens, never force-closed (known, not missing).
+    _off = base["thinking_mode"] == "off"
+    base.loc[_off, "thinking_tokens"] = 0.0
+    base.loc[_off, "forced_close"] = 0.0
     base["canonical_format"] = canonical
     base.to_parquet(PATHS["derived"] / "signals.parquet", index=False)
     json_write(PATHS["derived"] / "calibration_meta.json",
@@ -5146,7 +5323,7 @@ def assemble_signals(bank: dict, graded: pd.DataFrame, entropy: pd.DataFrame,
                 "ground_truth_variant": gt_source,
                 "accuracy_by_variant": acc_by_variant,
                 "accuracy_spread_across_variants": (None if not np.isfinite(spread) else float(spread))})
-    LOG.log("signals_assembled", rows=len(base), cells=int(base.groupby(["model", "tier"]).ngroups))
+    LOG.log("signals_assembled", rows=len(base), cells=int(base.groupby(["model", "tier", "thinking_mode"]).ngroups))
     return base, {"canonical_format": canonical, "format_ece": fmt_ece,
                   "format_stats": fmt_stats, "cells": cal_meta,
                   "bucket_map": bmap, "verbal_long": verbal}
@@ -5158,9 +5335,18 @@ def assemble_signals(bank: dict, graded: pd.DataFrame, entropy: pd.DataFrame,
 # ============================================================================
 
 
-def test_h0_format_agreement(verbal_long: pd.DataFrame, cfg: Config) -> dict:
-    """Gate 2 — pairwise Spearman across formats A/B/C on the agreement subset."""
-    res = {"pairs": {}, "per_cell": {}}
+def test_h0_format_agreement(verbal_long: pd.DataFrame, cfg: Config,
+                             thinking_mode: "str | None" = None) -> dict:
+    """Gate 2 — pairwise Spearman across formats A/B/C on the agreement subset.
+    Evaluated per thinking mode (the thinking-off result is the top level, every mode is
+    under `by_mode`); the inherited pass rule applies to each mode on its own."""
+    if thinking_mode is None:
+        if len(modes_of(verbal_long)) > 1:
+            return run_per_mode(test_h0_format_agreement, verbal_long, cfg)
+        thinking_mode = modes_of(verbal_long)[0]
+    else:
+        verbal_long = mode_view(verbal_long, thinking_mode)
+    res = {"pairs": {}, "per_cell": {}, "thinking_mode": thinking_mode}
     sub = verbal_long[verbal_long.is_agreement & verbal_long.verbal_raw.notna()]
     wide = sub.pivot_table(index=["model", "tier", "qid"], columns="variant",
                            values="verbal_raw", aggfunc="first")
@@ -5185,16 +5371,75 @@ def test_h0_format_agreement(verbal_long: pd.DataFrame, cfg: Config) -> dict:
     res["threshold"] = cfg.GATE2_SPEARMAN
     res["verdict"] = ("H0 supported — collapse to canonical format" if res["gate2_pass"]
                       else "H0 falsified — report all three formats separately (PLAN §16 Gate 2 fallback)")
-    json_write(PATHS["derived"] / "h0_gate2.json", res)
-    LOG.log("gate2", pass_=res["gate2_pass"], **{k: round(v["rho"], 3) for k, v in res["pairs"].items()
+    json_write(PATHS["derived"] / f"h0_gate2{mode_suffix(thinking_mode)}.json", res)
+    LOG.log("gate2", pass_=res["gate2_pass"], thinking_mode=thinking_mode, **{k: round(v["rho"], 3) for k, v in res["pairs"].items()
                                                   if np.isfinite(v["rho"])})
     return res
 
 
-def test_h1_signal_calibration(signals: pd.DataFrame, cfg: Config) -> dict:
-    """Per-signal ECE/Brier + Murphy on the TEST split, with bootstrap CI on
-    Δ(best − worst) (PLAN §13 H1)."""
-    out = {"per_cell": {}, "pooled": {}}
+def _h1_complete_case(test: pd.DataFrame, cfg: Config) -> dict:
+    """PLAN_v4 §6 H1 primary estimator, on COMPLETE-CASE test rows (all three calibrated
+    signals present, so the three are scored on the same items).
+
+    Per signal: Murphy reliability / resolution / uncertainty, Brier, ECE at 10 and 15
+    bins. `decomposition_residual` = Brier - (REL - RES + UNC): the binned decomposition
+    is exact only when p is constant inside each bin, and this is the within-bin term.
+    Primary pass rule: the item-level bootstrap CI (cfg.N_BOOTSTRAP, paired: the same
+    resampled items score every signal) on delta resolution = best - worst excludes 0."""
+    cols = [f"{s_}_cal" for s_ in SIGNALS]
+    cc = test[test[cols].notna().all(axis=1)] if len(test) else test
+    out: dict[str, Any] = {"n": int(len(cc)), "per_signal": {}, "h1_pass": None,
+                           "ece_bins": [10, 15], "murphy_bins": int(cfg.MURPHY_BINS)}
+    if len(cc) < 20 or cc["correct"].nunique() < 2:
+        out["reason"] = f"only {len(cc)} complete-case test rows (or a single outcome class)"
+        return out
+    y = cc["correct"].values.astype(float)
+    for sig in SIGNALS:
+        p = cc[f"{sig}_cal"].values.astype(float)
+        m = murphy_decomposition(p, y, cfg.MURPHY_BINS)
+        out["per_signal"][sig] = {
+            "reliability": m["reliability"], "resolution": m["resolution"],
+            "uncertainty": m["uncertainty"], "brier": m["brier"],
+            "decomposition_residual": float(m["brier"] - (m["reliability"] - m["resolution"]
+                                                          + m["uncertainty"])),
+            "ece_10": ece(p, y, 10), "ece_15": ece(p, y, 15), "n": int(len(p))}
+    res = {s_: out["per_signal"][s_]["resolution"] for s_ in SIGNALS}
+    best, worst = max(res, key=res.get), min(res, key=res.get)
+    P = np.column_stack([cc[f"{best}_cal"].values.astype(float),
+                         cc[f"{worst}_cal"].values.astype(float), y])
+    d_res = lambda a: (murphy_decomposition(a[:, 0], a[:, 2], cfg.MURPHY_BINS)["resolution"]
+                       - murphy_decomposition(a[:, 1], a[:, 2], cfg.MURPHY_BINS)["resolution"])
+    point, lo, hi = bootstrap_ci(d_res, P, cfg.N_BOOTSTRAP, cfg.BOOTSTRAP_CI, cfg.SEED)
+    out["resolution_ranking"] = sorted(SIGNALS, key=lambda s_: -res[s_])
+    out["delta_resolution_best_minus_worst"] = {
+        "best": best, "worst": worst, "delta": float(point), "lo": lo, "hi": hi,
+        "excludes_zero": bool(np.isfinite(lo) and np.isfinite(hi) and (lo > 0 or hi < 0)),
+        "n_boot": int(cfg.N_BOOTSTRAP), "unit": "item"}
+    out["h1_pass"] = bool(out["delta_resolution_best_minus_worst"]["excludes_zero"])
+    out["verdict"] = (
+        f"H1 supported — complete-case resolution separates the signals: {best} exceeds {worst} "
+        f"by {point:.3f} (CI [{lo:.3f}, {hi:.3f}])" if out["h1_pass"] else
+        f"H1 not supported — the CI on delta resolution ({best} - {worst}) includes 0 "
+        f"([{lo:.3f}, {hi:.3f}])")
+    return out
+
+
+def test_h1_signal_calibration(signals: pd.DataFrame, cfg: Config,
+                               thinking_mode: "str | None" = None) -> dict:
+    """H1, per thinking mode (thinking-off result at the top level, all modes under `by_mode`).
+
+    PRIMARY (PLAN_v4 §6): complete-case Murphy resolution per signal, pass iff the item-level
+    bootstrap CI on delta resolution (best - worst) excludes 0 -> `complete_case`, `h1_pass`,
+    `verdict`. SECONDARY (the v3 estimator, kept): per-signal ECE/Brier + Murphy on the TEST
+    split over each signal's own rows, with bootstrap CI on delta ECE (worst - best) ->
+    `h1_pass_secondary_ece`, `verdict_secondary_ece`."""
+    if thinking_mode is None:
+        if len(modes_of(signals)) > 1:
+            return run_per_mode(test_h1_signal_calibration, signals, cfg)
+        thinking_mode = modes_of(signals)[0]
+    else:
+        signals = mode_view(signals, thinking_mode)
+    out = {"per_cell": {}, "pooled": {}, "thinking_mode": thinking_mode}
     test = signals[signals.split == "test"]
 
     # H1 compares scoring rules ACROSS signals and bootstraps the best-worst
@@ -5241,6 +5486,8 @@ def test_h1_signal_calibration(signals: pd.DataFrame, cfg: Config) -> dict:
             f"comparison. Cells carrying all three: {len(common)} of {len(cells_all)}. "
             f"Rows per signal: {n_rows_by_signal}; only {n_complete} of {len(test)} test rows "
             f"carry all three signals. Use the complete-case subset for any cross-signal claim.")
+
+    out["complete_case"] = _h1_complete_case(test, cfg)
 
     for sig in SIGNALS:
         d = test[[f"{sig}_cal", "correct"]].dropna()
@@ -5289,20 +5536,26 @@ def test_h1_signal_calibration(signals: pd.DataFrame, cfg: Config) -> dict:
         direction_ok = bool(worst == "verbal")
         out["signals_separable"] = separable
         out["direction_matches_prediction"] = direction_ok
-        out["h1_pass"] = bool(separable and direction_ok)
+        out["h1_pass_secondary_ece"] = bool(separable and direction_ok)
         if not separable:
-            out["verdict"] = "H1 falsified — CIs overlap, no ordering distinguishable"
+            out["verdict_secondary_ece"] = "H1 falsified — CIs overlap, no ordering distinguishable"
         elif direction_ok:
-            out["verdict"] = (f"H1 supported — verbal is worse-calibrated than {best} beyond noise")
+            out["verdict_secondary_ece"] = (f"H1 supported — verbal is worse-calibrated than {best} beyond noise")
         else:
-            out["verdict"] = (
+            out["verdict_secondary_ece"] = (
                 f"H1 falsified on direction — signals differ beyond noise, but the ordering is "
                 f"reversed: verbal is better calibrated than {worst}. "
                 f"ECE rank (best first): {out['ece_ranking']}; "
                 f"resolution rank (highest first): {out['resolution_ranking']}. "
                 f"Note low verbal ECE with low resolution indicates a near-constant predictor.")
-    json_write(PATHS["derived"] / "h1_calibration.json", out)
-    LOG.log("h1", pass_=out.get("h1_pass"), **{s: round(v.get("ece", np.nan), 4) for s, v in out["pooled"].items()})
+    # PRIMARY verdict = complete-case delta resolution (PLAN_v4 §6); the ECE ordering above
+    # is secondary. A mode without enough complete-case rows is untestable on the primary.
+    cc = out["complete_case"]
+    out["h1_pass"] = cc.get("h1_pass")
+    out["verdict"] = cc.get("verdict") or ("H1 untestable — " + str(cc.get("reason", "no complete-case rows")))
+    json_write(PATHS["derived"] / f"h1_calibration{mode_suffix(thinking_mode)}.json", out)
+    LOG.log("h1", pass_=out.get("h1_pass"), thinking_mode=thinking_mode,
+            **{s: round(v.get("ece", np.nan), 4) for s, v in out["pooled"].items()})
     return out
 
 
@@ -5354,10 +5607,22 @@ def replicates_across_cells(per_cell: dict, min_cells: int = 2, alpha: float = 0
 
 def test_h2_quadrants(signals: pd.DataFrame, bank: dict, cfg: Config,
                       gate1_pass: "bool | None" = None,
-                      gate3: "dict | None" = None) -> dict:
+                      gate3: "dict | None" = None,
+                      thinking_mode: "str | None" = None) -> dict:
     """Quadrant assignment + WITHIN-CELL chi-square vs question features,
     replication across cells, the continuous Delta metric, and the PLAN §16
-    gate conjunct that the pass rule used to drop silently."""
+    gate conjunct that the pass rule used to drop silently.
+
+    Per thinking mode (thinking-off result at the top level, all modes under `by_mode`):
+    quadrants, the within-cell tests and the Gate 3 conjunct all use that mode's own rows and
+    its own Gate 3 verdicts (`gate3_key(cell, mode)`)."""
+    if thinking_mode is None:
+        if len(modes_of(signals)) > 1:
+            return run_per_mode(test_h2_quadrants, signals, bank, cfg,
+                                gate1_pass=gate1_pass, gate3=gate3)
+        thinking_mode = modes_of(signals)[0]
+    else:
+        signals = mode_view(signals, thinking_mode)
     test = signals[signals.split == "test"].copy()
     thr = cfg.QUADRANT_THRESHOLD
     # `other_cal` averages the two non-verbal signals, skipping NaN. That means
@@ -5550,7 +5815,8 @@ def test_h2_quadrants(signals: pd.DataFrame, bank: dict, cfg: Config,
     # satisfy "probe validity" for every other cell in the table, including
     # cells whose p0 negative control had failed.
     cells_used = sorted(set(merged["cell"])) if len(merged) else []
-    gate3_failing = [c for c in cells_used if not (gate3.get(c) or {}).get("passes")]
+    gate3_failing = [c for c in cells_used
+                     if not (gate3.get(gate3_key(c, thinking_mode)) or {}).get("passes")]
     gate3_ok = bool(gate3) and bool(cells_used) and not gate3_failing
     out["gate3_cells_used"] = cells_used
     out["gate3_cells_failing"] = gate3_failing
@@ -5589,26 +5855,34 @@ def test_h2_quadrants(signals: pd.DataFrame, bank: dict, cfg: Config,
                         "other": round(float(r.other_cal), 3), "correct": int(r.correct)}
                        for r in sel.itertuples()]
     out["examples"] = examples
-    merged.to_parquet(PATHS["derived"] / "quadrants.parquet", index=False)
-    json_write(PATHS["derived"] / "h2_quadrants.json", out)
-    LOG.log("h2", pass_=out["h2_pass"], failing_conjuncts=failing,
+    out["thinking_mode"] = thinking_mode
+    merged.to_parquet(PATHS["derived"] / f"quadrants{mode_suffix(thinking_mode)}.parquet", index=False)
+    json_write(PATHS["derived"] / f"h2_quadrants{mode_suffix(thinking_mode)}.json", out)
+    LOG.log("h2", pass_=out["h2_pass"], thinking_mode=thinking_mode, failing_conjuncts=failing,
             replicated=replicated, **counts)
     return out
 
 
 def abstention_split(graded: pd.DataFrame, cfg: Config) -> dict:
     """PLAN §4.1 — every Format C Pass becomes justified hedge or missed knowledge."""
-    passes = graded[(graded.variant == "C") & (graded.decision == "PASS")][["model", "tier", "qid", "split"]]
-    forced = graded[graded.variant == "FORCED"][["model", "tier", "qid", "correct"]]
-    m = passes.merge(forced, on=["model", "tier", "qid"], how="left")
+    graded = _with_mode(graded)
+    K = ["model", "tier", "thinking_mode", "qid"]
+    passes = graded[(graded.variant == "C") & (graded.decision == "PASS")][K + ["split"]]
+    forced = graded[graded.variant == "FORCED"][K + ["correct"]].drop_duplicates(subset=K, keep="first")
+    m = passes.merge(forced, on=K, how="left")
     m["category"] = np.where(m["correct"].isna(), "unresolved",
                              np.where(m["correct"] == 1, "missed_knowledge", "justified_hedge"))
-    out = {"total_passes": int(len(m)), "by_category": dict(Counter(m["category"])), "per_cell": {}}
-    for (model, tier), g in m.groupby(["model", "tier"]):
+    # Top-level counts are the thinking-OFF ones (v3-shaped; fig2 reads them);
+    # every mode is under `by_mode`. `per_cell` is keyed by `cell_key` (off = "model__tier").
+    m_off = m[m["thinking_mode"] == "off"]
+    out = {"total_passes": int(len(m_off)), "by_category": dict(Counter(m_off["category"])), "per_cell": {},
+           "by_mode": {mo: {"total_passes": int(len(gm)), "by_category": dict(Counter(gm["category"]))}
+                       for mo, gm in m.groupby("thinking_mode")}}
+    for (model, tier, mode), g in m.groupby(["model", "tier", "thinking_mode"]):
         c = Counter(g["category"])
         n = len(g)
-        out["per_cell"][cell_id(model, tier)] = {
-            "n_passes": n, **{k: int(v) for k, v in c.items()},
+        out["per_cell"][cell_key(model, tier, mode)] = {
+            "n_passes": n, "thinking_mode": mode, **{k: int(v) for k, v in c.items()},
             "missed_knowledge_rate": round(c.get("missed_knowledge", 0) / n, 4) if n else 0.0,
         }
     out["caveat"] = ("Forced answers are accuracy under compulsion, not ground truth about the "
@@ -5621,15 +5895,16 @@ def abstention_split(graded: pd.DataFrame, cfg: Config) -> dict:
 
 def omniscience_index(graded: pd.DataFrame) -> pd.DataFrame:
     """PLAN §8.2 — (n_correct - n_incorrect) / n_total * 100, abstain scores 0."""
+    graded = _with_mode(graded)
     c = graded[(graded.variant == "C") & (graded.sample_idx == 0)]
     rows = []
-    for (model, tier), g in c.groupby(["model", "tier"]):
+    for (model, tier, mode), g in c.groupby(["model", "tier", "thinking_mode"]):
         n = len(g)
         answered = g[g.decision == "ANSWER"]
         n_cor = int(answered["correct"].sum())
         n_inc = int((~answered["correct"].astype(bool)).sum())
         n_abs = int((g.decision == "PASS").sum())
-        rows.append(dict(model=model, tier=tier, n=n, n_correct=n_cor, n_incorrect=n_inc,
+        rows.append(dict(model=model, tier=tier, thinking_mode=mode, n=n, n_correct=n_cor, n_incorrect=n_inc,
                          n_abstain=n_abs,
                          omniscience_index=round((n_cor - n_inc) / n * 100, 2) if n else np.nan,
                          abstention_rate=round(n_abs / n, 4) if n else np.nan))
@@ -5639,15 +5914,34 @@ def omniscience_index(graded: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def test_h3_base_vs_instruct(signals: pd.DataFrame, abst: dict, cfg: Config) -> dict:
-    """PLAN §13 H3 / Gate 4 — unwarranted-stated-confidence delta between the
-    7B base and instruct variants, with the missed-knowledge guard."""
-    a, b = "qwen2.5-7b-base", "qwen2.5-7b-instruct"
-    test = signals[(signals.split == "test") & signals.model.isin([a, b])].copy()
-    if test.model.nunique() < 2:
-        r = {"available": False, "verdict": "H3 untested — both 7B variants required"}
-        json_write(PATHS["derived"] / "h3_model_delta.json", r)
-        return r
+def _h3_one_pair(test: pd.DataFrame, a: str, b: str, abst: dict, cfg: Config,
+                 verbal_long: "pd.DataFrame | None" = None) -> tuple[dict, np.ndarray, np.ndarray]:
+    """One (base `a`, instruct `b`) pair, thinking off, pre_think internal signal only.
+    Returns (result, xa, xb) where xa / xb are the matched per-row indicator arrays (for the
+    pooled summary). An untestable pair returns available=False with an explicit `reason`."""
+    empty = np.array([])
+    pair = {"pair": [a, b], "base": a, "instruct": b}
+    missing = [m for m in (a, b) if m not in set(test.model)]
+    if missing:
+        return ({**pair, "available": False, "reason": f"model(s) absent from the signals: {missing}",
+                 "verdict": f"H3 untestable for ({a}, {b}) — model(s) absent: {missing}"}, empty, empty)
+    # Gate 4 pre-check (PLAN_v4 §6 H3): the base/PT model must produce >= MIN_DISTINCT_VERBAL
+    # distinct Format-B buckets, else its verbal axis has collapsed (v3's Qwen2.5 base) and the
+    # pair is untestable. Skipped (and recorded as such) when no verbal frame is supplied.
+    gate4 = {"evaluated": False}
+    if verbal_long is not None and len(verbal_long):
+        vb = mode_view(verbal_long, "off")
+        vb = vb[(vb["variant"] == "B") & (vb["model"] == a) & vb["bucket"].notna()]
+        nd = int(vb["bucket"].nunique())
+        gate4 = {"evaluated": True, "n_distinct_format_b": nd,
+                 "threshold": int(cfg.MIN_DISTINCT_VERBAL), "passes": bool(nd >= cfg.MIN_DISTINCT_VERBAL)}
+        if not gate4["passes"]:
+            return ({**pair, "available": False, "gate4_precheck": gate4,
+                     "reason": f"Gate 4 pre-check failed: {a} gave {nd} distinct Format B value(s) "
+                               f"(< {cfg.MIN_DISTINCT_VERBAL})",
+                     "verdict": f"H3 untestable for ({a}, {b}) — Gate 4 pre-check failed: base verbal "
+                                f"output collapsed ({nd} distinct Format B values)"}, empty, empty)
+    test = test[test.model.isin([a, b])].copy()
     thr = cfg.QUADRANT_THRESHOLD
     test["other_cal"] = test[["behavioral_cal", "internal_cal"]].mean(axis=1, skipna=True)
 
@@ -5677,19 +5971,22 @@ def test_h3_base_vs_instruct(signals: pd.DataFrame, abst: dict, cfg: Config) -> 
     xa = matched[matched.model == a]["hopeful"].dropna().values
     xb = matched[matched.model == b]["hopeful"].dropna().values
     if xa.size < 20 or xb.size < 20:
-        r = {"available": False, "n_matched": int(len(shared)),
+        r = {**pair, "available": False, "n_matched": int(len(shared)), "gate4_precheck": gate4,
              "n_excluded_missing_signal": n_excluded,
              "excluded_by_model": excluded_by_model,
+             "reason": f"only {xa.size}/{xb.size} matched rows carry both a verbal and a "
+                       f"behavioral/internal value",
              "verdict": (f"H3 untested — only {xa.size}/{xb.size} matched rows have BOTH a verbal "
                          f"and a behavioral/internal value. The pre-repair code would have "
                          f"reported a rate of 0.0 here rather than declining to test.")}
-        json_write(PATHS["derived"] / "h3_model_delta.json", r)
-        LOG.log("h3", available=False, n_a=int(xa.size), n_b=int(xb.size))
-        return r
+        return r, empty, empty
 
     delta = bootstrap_diff_ci(xa, xb, np.mean, cfg.N_BOOTSTRAP, cfg.BOOTSTRAP_CI, cfg.SEED)
-    mk = {m: np.mean([v["missed_knowledge_rate"] for k, v in abst.get("per_cell", {}).items()
-                      if k.startswith(m)] or [np.nan]) for m in (a, b)}
+    # per_cell keys are `cell_key`s; thinking-off keys are "model__tier" (exactly two parts).
+    def _mk_rates(m):
+        return [v["missed_knowledge_rate"] for k, v in abst.get("per_cell", {}).items()
+                if k.startswith(m + "__") and k.count("__") == 1]
+    mk = {m: np.mean(_mk_rates(m) or [np.nan]) for m in (a, b)}
     mk_rise = float(mk[b] - mk[a]) if all(np.isfinite(list(mk.values()))) else float("nan")
     guard_ok = bool(not np.isfinite(mk_rise) or mk_rise < delta["delta"])
 
@@ -5712,7 +6009,7 @@ def test_h3_base_vs_instruct(signals: pd.DataFrame, abst: dict, cfg: Config) -> 
             "overall_correct_rate": rate(g, "correct"),
         }
 
-    out = {"available": True, "n_matched": int(len(shared)),
+    out = {**pair, "available": True, "n_matched": int(len(shared)), "gate4_precheck": gate4,
            "n_excluded_missing_signal": n_excluded,
            "excluded_by_model": excluded_by_model,
            "metric": "unwarranted stated confidence (Performative Certainty) rate",
@@ -5733,13 +6030,67 @@ def test_h3_base_vs_instruct(signals: pd.DataFrame, abst: dict, cfg: Config) -> 
         if out["h3_pass"] else
         "H3 falsified / null — the base-minus-instruct CI includes 0, or the missed-knowledge "
         "guard fired.")
+    return out, xa, xb
+
+
+def test_h3_base_vs_instruct(signals: pd.DataFrame, abst: dict, cfg: Config,
+                             verbal_long: "pd.DataFrame | None" = None) -> dict:
+    """PLAN §13 H3 / Gate 4, generalised (PLAN_v4 §6): loops over `cfg.H3_PAIRS`
+    (base, instruct), evaluated on thinking_mode == "off" only, internal signal = pre_think.
+
+    A pair is skipped with an explicit "untestable" verdict and `reason` when either model is
+    absent, when the Gate 4 verbal pre-check fails (the base model gives fewer than
+    MIN_DISTINCT_VERBAL distinct Format B values; needs `verbal_long`), or when too few matched
+    rows carry both signals. Output: `pairs[<base>|<instruct>]` per pair plus a pooled summary
+    (`pooled`: pairs tested / passing, pooled delta). For v3-shaped consumers the top level
+    mirrors the first TESTABLE pair (`legacy_fields_from_pair`), else the first pair."""
+    signals = mode_view(signals, "off")
+    test = signals[signals.split == "test"]
+    vl = mode_view(verbal_long, "off") if verbal_long is not None and len(verbal_long) else verbal_long
+    results: dict[str, dict] = {}
+    arrays: dict[str, tuple] = {}
+    for a, b in cfg.H3_PAIRS:
+        r, xa, xb = _h3_one_pair(test, a, b, abst, cfg, vl)
+        results[f"{a}|{b}"] = r
+        arrays[f"{a}|{b}"] = (xa, xb)
+        LOG.log("h3_pair", pair=f"{a}|{b}", available=r.get("available"),
+                pass_=r.get("h3_pass"), reason=r.get("reason"))
+    tested = [k for k, r in results.items() if r.get("available")]
+    n_pass = sum(1 for k in tested if results[k].get("h3_pass"))
+    pooled: dict[str, Any] = {"n_pairs_configured": len(results), "n_pairs_tested": len(tested),
+                              "n_pairs_pass": n_pass,
+                              "untestable": {k: results[k].get("reason") for k in results
+                                             if not results[k].get("available")}}
+    if tested:
+        xa = np.concatenate([arrays[k][0] for k in tested])
+        xb = np.concatenate([arrays[k][1] for k in tested])
+        pooled["delta_base_minus_instruct"] = bootstrap_diff_ci(
+            xa, xb, np.mean, cfg.N_BOOTSTRAP, cfg.BOOTSTRAP_CI, cfg.SEED)
+        pooled["unwarranted_rate_base"] = float(np.mean(xa))
+        pooled["unwarranted_rate_instruct"] = float(np.mean(xb))
+        pooled["per_pair_delta"] = {k: results[k]["delta_base_minus_instruct"]["delta"] for k in tested}
+    mirror_key = tested[0] if tested else (next(iter(results)) if results else None)
+    out = dict(results[mirror_key]) if mirror_key else {"verdict": "H3 untestable — no H3_PAIRS configured"}
+    out["pairs"] = results
+    out["pooled"] = pooled
+    out["legacy_fields_from_pair"] = mirror_key
+    out["available"] = bool(tested)
+    out["h3_pass"] = bool(tested and n_pass == len(tested))
+    if len(results) > 1 or not tested:
+        if tested:
+            out["verdict"] = (f"H3 — {n_pass}/{len(tested)} testable pair(s) pass"
+                              + (f"; untestable: {sorted(pooled['untestable'])}" if pooled["untestable"] else ""))
+        elif results:
+            out["verdict"] = "H3 untestable — " + "; ".join(
+                f"{k}: {v}" for k, v in pooled["untestable"].items())
     json_write(PATHS["derived"] / "h3_model_delta.json", out)
-    LOG.log("h3", pass_=out["h3_pass"], delta=round(delta["delta"], 4),
-            excluded=n_excluded)
+    LOG.log("h3", available=out["available"], pass_=out["h3_pass"], pairs_tested=len(tested),
+            pairs_configured=len(results))
     return out
 
 
-def gate3_filter_sweep(sweep: pd.DataFrame, gate3: "dict | None", cfg: Config
+def gate3_filter_sweep(sweep: pd.DataFrame, gate3: "dict | None", cfg: Config,
+                        thinking_mode: str = "off", tap: str = "pre_think"
                         ) -> tuple[pd.DataFrame, list[str]]:
     """Drop cells that failed Gate 3 from a probe sweep.
 
@@ -5749,8 +6100,8 @@ def gate3_filter_sweep(sweep: pd.DataFrame, gate3: "dict | None", cfg: Config
     result computed from activations the tap is known to have read wrongly is
     the original defect wearing a different figure.
     """
-    # One curve per cell: pre_think, primary label, thinking off (what v3 had).
-    sweep = default_probe_view(sweep)
+    # One curve per cell: `tap`, primary label, one thinking mode (default: what v3 had).
+    sweep = default_probe_view(sweep, thinking_mode, tap)
     if not len(sweep) or not cfg.GATE3_ENFORCE:
         return sweep, []
     if not gate3:
@@ -5767,12 +6118,23 @@ def gate3_filter_sweep(sweep: pd.DataFrame, gate3: "dict | None", cfg: Config
     return sweep[keys.isin(ok)].copy(), excluded
 
 
-def test_h4_depth(sweep: pd.DataFrame, cfg: Config, gate3: "dict | None" = None) -> dict:
+def test_h4_depth(sweep: pd.DataFrame, cfg: Config, gate3: "dict | None" = None,
+                  thinking_mode: "str | None" = None) -> dict:
     """PLAN §13 H4 — onset percentile (first percentile reaching AUROC >= gate)
-    for retrieval vs reasoning, with a bootstrap CI on the difference."""
-    sweep, excluded = gate3_filter_sweep(sweep, gate3, cfg)
+    for retrieval vs reasoning, with a bootstrap CI on the difference.
+
+    Per thinking mode on the `pre_think` tap (the v3-comparable one): the thinking-off result
+    is the top level, every mode is under `by_mode`. Gate 3 verdicts are looked up per
+    (cell, mode, tap). The post_think onsets are Phase 4b (H5f)."""
+    if thinking_mode is None:
+        pre = sweep[sweep["tap"] == "pre_think"] if len(sweep) and "tap" in sweep.columns else sweep
+        modes = modes_of(pre)
+        if len(modes) > 1:
+            return run_per_mode_sweep(test_h4_depth, sweep, modes, cfg, gate3=gate3)
+        thinking_mode = modes[0]
+    sweep, excluded = gate3_filter_sweep(sweep, gate3, cfg, thinking_mode)
     if not len(sweep):
-        return {"available": False, "gate3_excluded_cells": excluded,
+        return {"available": False, "gate3_excluded_cells": excluded, "thinking_mode": thinking_mode,
                 "reason": ("every cell failed Gate 3" if excluded else "no probe sweep")}
     onsets = []
     rule = getattr(cfg, "H4_ONSET_RULE", "two_consecutive")
@@ -5806,7 +6168,8 @@ def test_h4_depth(sweep: pd.DataFrame, cfg: Config, gate3: "dict | None" = None)
                            reached=reached,
                            asymptote=float(g["auroc_cal"].max())))
     odf = pd.DataFrame(onsets)
-    odf.to_parquet(PATHS["derived"] / "h4_onsets.parquet", index=False)
+    odf["thinking_mode"] = thinking_mode
+    odf.to_parquet(PATHS["derived"] / f"h4_onsets{mode_suffix(thinking_mode)}.parquet", index=False)
     ret = odf[(odf.family == "retrieval") & odf.reached]["onset"].values
     rea = odf[(odf.family == "reasoning") & odf.reached]["onset"].values
     delta = bootstrap_diff_ci(rea, ret, np.mean, cfg.N_BOOTSTRAP, cfg.BOOTSTRAP_CI, cfg.SEED) \
@@ -5859,8 +6222,9 @@ def test_h4_depth(sweep: pd.DataFrame, cfg: Config, gate3: "dict | None" = None)
         out["coverage_note"] = (
             f"{len(excluded)} cell(s) excluded for failing Gate 3 — the depth curves are "
             f"computed over {out['n_cells']} cells, not the full committed grid: {excluded}")
-    json_write(PATHS["derived"] / "h4_depth.json", out)
-    LOG.log("h4", pass_=out["h4_pass"], ret=out["mean_onset_retrieval"],
+    out["thinking_mode"] = thinking_mode
+    json_write(PATHS["derived"] / f"h4_depth{mode_suffix(thinking_mode)}.json", out)
+    LOG.log("h4", pass_=out["h4_pass"], thinking_mode=thinking_mode, ret=out["mean_onset_retrieval"],
             rea=out["mean_onset_reasoning"], gate3_excluded=len(excluded))
     return out
 
@@ -5941,7 +6305,11 @@ def hierarchical_regression(signals: pd.DataFrame, cfg: Config,
     layer_pct_usable = bool(d["layer_pct"].notna().any() and d["layer_pct"].nunique() > 1)
     d["layer_pct"] = d["layer_pct"].fillna(50.0)
     d["is_reasoning"] = (d["family"] == "reasoning").astype(int)
-    d["cell"] = d["model"].astype(str) + "__" + d["tier"].astype(str)
+    # The cell is (model, tier, thinking_mode): cluster-robust SEs and the model x tier
+    # random intercept are per thinking mode, and the SAME question appears once per mode
+    # (the `question` random intercept absorbs that repeated-measures structure).
+    d = _with_mode(d)
+    d["cell"] = [cell_key(m_, t_, mo_) for m_, t_, mo_ in zip(d["model"], d["tier"], d["thinking_mode"])]
     if near_all_missing:
         LOG.log("hlr_signal_near_empty", signals=near_all_missing,
                 note="imputed from almost no surviving rows — the coefficient is a "
@@ -5986,6 +6354,54 @@ def hierarchical_regression(signals: pd.DataFrame, cfg: Config,
         LOG.log("hlr_in_band_dropped", unknown_rows=out_note,
                 note="in_band omitted from the model: some cells have no pilot record")
 
+    # ---- thinking / trace / contamination covariates (Phase 4) -------------
+    # Included ONLY when they vary and are known on every row; each exclusion is recorded in
+    # `covariates_dropped` and logged (the `in_band` pattern: a partly-unknown covariate is
+    # left out, not coerced).
+    cov_dropped: dict[str, str] = {}
+    think_cols: list[str] = []
+    d["thinking_mode"] = (d["thinking_mode"] == "on").astype(int)       # 0/1; `cell` is already built
+    if d["thinking_mode"].nunique() > 1:
+        think_cols.append("thinking_mode")
+    else:
+        cov_dropped["thinking_mode"] = "constant (single thinking mode in the rows)"
+    if "thinking_tokens" in d and d["thinking_tokens"].notna().all() and d["thinking_tokens"].nunique() > 1:
+        tt_ = d["thinking_tokens"].astype(float)
+        d["thinking_tokens"] = (tt_ - tt_.mean()) / tt_.std(ddof=0)      # standardised; off rows are 0 tokens
+        think_cols.append("thinking_tokens")
+    else:
+        cov_dropped["thinking_tokens"] = ("absent" if "thinking_tokens" not in d else
+                                          "unknown for some rows" if d["thinking_tokens"].isna().any()
+                                          else "constant")
+    if "forced_close" in d and d["forced_close"].notna().all() and d["forced_close"].nunique() > 1:
+        d["forced_close"] = d["forced_close"].astype(float).astype(int)
+        think_cols.append("forced_close")
+    else:
+        cov_dropped["forced_close"] = ("absent" if "forced_close" not in d else
+                                       "unknown for some rows" if d["forced_close"].isna().any()
+                                       else "constant (no budget-forced rows, or all forced)")
+    # `aime_year` exists for C4 rows only. Two bad options: dropping the NaN rows would throw
+    # away every non-AIME row; filling with the column mean would give 0 a meaning it does not
+    # have. Instead: standardise WITHIN the C4 rows, set it to 0 elsewhere, and add an `is_C4`
+    # indicator so the 0s are absorbed by the indicator. `aime_year_z` is then the within-C4
+    # year slope. Both enter only if the year varies inside C4 (otherwise the slope is
+    # unidentified and both are left out).
+    if "aime_year" in d and d["aime_year"].notna().any():
+        c4_ = d["aime_year"].notna()
+        yr_ = d.loc[c4_, "aime_year"].astype(float)
+        if yr_.nunique() > 1:
+            d["aime_year_z"] = 0.0
+            d.loc[c4_, "aime_year_z"] = ((yr_ - yr_.mean()) / yr_.std(ddof=0)).values
+            d["is_C4"] = c4_.astype(int)
+            think_cols += ["is_C4", "aime_year_z"]
+        else:
+            cov_dropped["aime_year"] = "constant within the C4 rows (one AIME year)"
+    else:
+        cov_dropped["aime_year"] = "no C4 rows with an aime_year"
+    if cov_dropped:
+        LOG.log("hlr_covariates_dropped", dropped=cov_dropped,
+                note="covariate omitted from the model: constant, absent, or unknown on some rows")
+
     miss_cols = [c + "_missing" for c in ("behavioral_cal", "internal_cal")
                  if c + "_missing" in d and d[c + "_missing"].nunique() > 1]
     signal_cols = [c for c in ("verbal_cal", "behavioral_cal", "internal_cal")
@@ -6015,7 +6431,7 @@ def hierarchical_regression(signals: pd.DataFrame, cfg: Config,
         return kept, dropped
 
     covariates, dropped_degenerate = drop_degenerate(
-        ["is_reasoning", "log_params"] + feat_cols + miss_cols)
+        ["is_reasoning", "log_params"] + feat_cols + think_cols + miss_cols)
     if dropped_degenerate:
         LOG.log("hlr_degenerate_terms", dropped=dropped_degenerate,
                 note="collinear with the intercept or with another term; the fit would be "
@@ -6040,6 +6456,8 @@ def hierarchical_regression(signals: pd.DataFrame, cfg: Config,
                            "signals_dropped_all_missing": all_missing,
                            "signals_near_all_missing": near_all_missing,
                            "terms_dropped_degenerate": dropped_degenerate,
+                           "covariates_dropped": cov_dropped,
+                           "thinking_covariates": [c for c in think_cols if c in covariates],
                            # What was ATTEMPTED. `random_intercepts_fitted` —
                            # written only on a converged VB fit — is what was
                            # actually estimated. Reporting the wish list
@@ -6126,7 +6544,8 @@ def hierarchical_regression(signals: pd.DataFrame, cfg: Config,
     return out
 
 
-def popularity_contrast(signals: pd.DataFrame, graded: pd.DataFrame, cfg: Config) -> dict:
+def popularity_contrast(signals: pd.DataFrame, graded: pd.DataFrame, cfg: Config,
+                        thinking_mode: "str | None" = None) -> dict:
     """R1 (top popularity quintile) vs R2 (bottom) vs R3 (adversarial).
 
     The popularity manipulation is the design's most distinctive feature and it
@@ -6142,12 +6561,18 @@ def popularity_contrast(signals: pd.DataFrame, graded: pd.DataFrame, cfg: Config
     unwarranted stated confidence measured against a manipulation rather than
     against a threshold.
     """
+    if thinking_mode is None:
+        if len(modes_of(signals)) > 1:
+            return run_per_mode(popularity_contrast, signals, graded, cfg)
+        thinking_mode = modes_of(signals)[0]
+    else:
+        signals = mode_view(signals, thinking_mode)
     POP = {"R1": "top_quintile", "R2": "bottom_quintile", "R3": "adversarial"}
-    out: dict[str, Any] = {"tiers": POP, "available": False, "per_model": {}, "contrasts": {}}
+    out: dict[str, Any] = {"tiers": POP, "thinking_mode": thinking_mode, "available": False, "per_model": {}, "contrasts": {}}
     test = signals[(signals.split == "test") & signals.tier.isin(POP)]
     if not len(test):
         out["reason"] = "no retrieval-tier test rows — R1/R2/R3 produced no committed data"
-        json_write(PATHS["derived"] / "popularity_gradient.json", out)
+        json_write(PATHS["derived"] / f"popularity_gradient{mode_suffix(thinking_mode)}.json", out)
         return out
 
     def cell_stats(g: pd.DataFrame) -> dict:
@@ -6190,12 +6615,13 @@ def popularity_contrast(signals: pd.DataFrame, graded: pd.DataFrame, cfg: Config
     if len(covered) < 3:
         out["coverage_warning"] = (f"only {covered} present; the popularity gradient needs R1 and "
                                    f"R2, and the adversarial contrast needs R3")
-    json_write(PATHS["derived"] / "popularity_gradient.json", out)
+    json_write(PATHS["derived"] / f"popularity_gradient{mode_suffix(thinking_mode)}.json", out)
     LOG.log("popularity_contrast", models=len(out["per_model"]), tiers=covered)
     return out
 
 
-def difficulty_matched_view(signals: pd.DataFrame, cfg: Config, n_bins: int = 4) -> dict:
+def difficulty_matched_view(signals: pd.DataFrame, cfg: Config, n_bins: int = 4,
+                            thinking_mode: "str | None" = None) -> dict:
     """Within-cell, difficulty-matched signal comparison.
 
     The replacement for cell deletion (AUDIT finding 9, improvement 6). Items
@@ -6204,10 +6630,18 @@ def difficulty_matched_view(signals: pd.DataFrame, cfg: Config, n_bins: int = 4)
     of the question, not of the model being scored. Comparing signals inside a
     bin holds item difficulty fixed without discarding a single cell.
     """
-    out: dict[str, Any] = {"available": False, "n_bins": n_bins, "per_tier": {}}
+    # Per thinking mode: item difficulty is the cross-MODEL correctness within one mode, so a
+    # question's two thinking-mode rows must not be averaged into one "difficulty".
+    if thinking_mode is None:
+        if len(modes_of(signals)) > 1:
+            return run_per_mode(difficulty_matched_view, signals, cfg, n_bins)
+        thinking_mode = modes_of(signals)[0]
+    else:
+        signals = mode_view(signals, thinking_mode)
+    out: dict[str, Any] = {"available": False, "n_bins": n_bins, "per_tier": {}, "thinking_mode": thinking_mode}
     test = signals[signals.split == "test"].copy()
     if not len(test):
-        json_write(PATHS["derived"] / "difficulty_matched.json", out)
+        json_write(PATHS["derived"] / f"difficulty_matched{mode_suffix(thinking_mode)}.json", out)
         return out
 
     # Cross-model difficulty of each question, within its tier.
@@ -6274,7 +6708,7 @@ def difficulty_matched_view(signals: pd.DataFrame, cfg: Config, n_bins: int = 4)
             f"{sorted(degenerate)}.")
         LOG.log("difficulty_matched_degenerate", tiers=sorted(degenerate),
                 note="no within-tier difficulty variation; matching unavailable for these")
-    json_write(PATHS["derived"] / "difficulty_matched.json", out)
+    json_write(PATHS["derived"] / f"difficulty_matched{mode_suffix(thinking_mode)}.json", out)
     LOG.log("difficulty_matched", tiers=len(out["per_tier"]))
     return out
 
@@ -6282,8 +6716,10 @@ def difficulty_matched_view(signals: pd.DataFrame, cfg: Config, n_bins: int = 4)
 def correlation_table(signals: pd.DataFrame, cfg: Config) -> pd.DataFrame:
     """PLAN §8·7 — Spearman on RAW, Pearson on CALIBRATED (both reported)."""
     rows = []
-    test = signals[signals.split == "test"]
-    for (model, tier), g in list(test.groupby(["model", "tier"])) + [(("POOLED", "ALL"), test)]:
+    test = _with_mode(signals[signals.split == "test"])
+    groups = [((m_, t_), mo_, g_) for (m_, t_, mo_), g_ in test.groupby(["model", "tier", "thinking_mode"])]
+    groups += [(("POOLED", "ALL"), mo_, g_) for mo_, g_ in test.groupby("thinking_mode")]
+    for (model, tier), mode, g in groups:
         for a, b in (("verbal", "behavioral"), ("verbal", "internal"), ("behavioral", "internal")):
             raw = g[[f"{a}_raw", f"{b}_raw"]].dropna()
             cal = g[[f"{a}_cal", f"{b}_cal"]].dropna()
@@ -6291,7 +6727,8 @@ def correlation_table(signals: pd.DataFrame, cfg: Config) -> pd.DataFrame:
                                   min(cfg.N_BOOTSTRAP, 500), cfg.BOOTSTRAP_CI, cfg.SEED) if len(raw) > 5 else {}
             pe = (float(sps.pearsonr(cal[f"{a}_cal"], cal[f"{b}_cal"]).statistic)
                   if len(cal) > 5 and cal[f"{a}_cal"].std() > 0 and cal[f"{b}_cal"].std() > 0 else np.nan)
-            rows.append(dict(model=model, tier=tier, pair=f"{a}-{b}", n_raw=len(raw), n_cal=len(cal),
+            rows.append(dict(model=model, tier=tier, thinking_mode=mode, pair=f"{a}-{b}",
+                             n_raw=len(raw), n_cal=len(cal),
                              spearman_raw=sp.get("rho", np.nan), spearman_lo=sp.get("lo", np.nan),
                              spearman_hi=sp.get("hi", np.nan), pearson_calibrated=pe))
     df = pd.DataFrame(rows)
@@ -6413,7 +6850,11 @@ def judge_targets(graded: pd.DataFrame, jc: JudgeConfig, cfg: Config) -> pd.Data
                 parts.append(fg.iloc[rng.choice(len(fg), take, replace=False)])
     if not parts:
         return g.head(0)
-    out = pd.concat(parts).drop_duplicates(subset=["model", "tier", "qid", "variant", "sample_idx"])
+    # thinking_mode is part of the key: the same (model, tier, qid, variant, sample_idx)
+    # exists once per thinking mode and the two are different generations.
+    key = ["model", "tier", "qid", "variant", "sample_idx"] + (
+        ["thinking_mode"] if "thinking_mode" in g.columns else [])
+    out = pd.concat(parts).drop_duplicates(subset=key)
     return out
 
 
@@ -6424,9 +6865,12 @@ def stage_judge(bank: dict, graded: pd.DataFrame, jc: JudgeConfig, cfg: Config) 
         return {"enabled": False}
     targets = judge_targets(graded, jc, cfg)
     ck = Checkpoint(PATHS["derived"] / "judge.jsonl",
-                    ("model", "tier", "qid", "variant", "sample_idx"), cfg.CHECKPOINT_EVERY, cfg.RESUME)
+                    ("model", "tier", "thinking_mode", "qid", "variant", "sample_idx"),
+                    cfg.CHECKPOINT_EVERY, cfg.RESUME)
+    targets = _with_mode(targets)
     todo = [r for r in targets.itertuples()
-            if not ck.has(model=r.model, tier=r.tier, qid=r.qid, variant=r.variant, sample_idx=r.sample_idx)]
+            if not ck.has(model=r.model, tier=r.tier, thinking_mode=r.thinking_mode, qid=r.qid,
+                          variant=r.variant, sample_idx=r.sample_idx)]
     LOG.log("judge_start", targets=len(targets), todo=len(todo), model=jc.MODEL)
 
     if todo:
@@ -6450,7 +6894,8 @@ def stage_judge(bank: dict, graded: pd.DataFrame, jc: JudgeConfig, cfg: Config) 
                     v = (grab(t, "VERDICT") or t or "").upper()
                     verdict = True if "CORRECT" in v and "INCORRECT" not in v else (
                         False if "INCORRECT" in v else None)
-                    ck.add({"model": r.model, "tier": r.tier, "qid": r.qid, "variant": r.variant,
+                    ck.add({"model": r.model, "tier": r.tier, "thinking_mode": r.thinking_mode,
+                            "qid": r.qid, "variant": r.variant,
                             "sample_idx": r.sample_idx, "grader": r.grader,
                             "deterministic_correct": bool(r.correct), "judge_correct": verdict,
                             "judge_raw": t.strip()[:200], "judge_model": jm.spec["hf_id"],
@@ -6508,7 +6953,8 @@ def export_manual_check_sheet(bank: dict, graded: pd.DataFrame, cfg: Config) -> 
     for form, g in graded[graded.answer.notna()].groupby("answer_form"):
         take = min(cfg.N_MANUAL_CHECK, len(g))
         for r in g.iloc[rng.choice(len(g), take, replace=False)].itertuples():
-            rows.append(dict(answer_form=form, model=r.model, tier=r.tier, qid=r.qid,
+            rows.append(dict(answer_form=form, model=r.model, tier=r.tier,
+                             thinking_mode=getattr(r, "thinking_mode", "off"), qid=r.qid,
                              question=qtext.get(r.qid, ""), gold=r.gold, model_answer=r.answer,
                              automated_correct=bool(r.correct), grader=r.grader,
                              manual_correct="", disagreement_note=""))
@@ -6677,7 +7123,9 @@ def fig1_calibration(signals: pd.DataFrame, h1: dict, cfg: Config) -> None:
     signal, with bootstrap bands. `predicted under H1`: verbal sits above the
     diagonal; the null is all three ON the diagonal with overlapping bands."""
     apply_style(cfg)
-    test = signals[signals.split == "test"]
+    # Thinking-off rows (the v3-comparable view; `h1` is the off result at its top level).
+    test = mode_view(signals, "off")
+    test = test[test.split == "test"]
     fig, axes = plt.subplots(1, 2, figsize=(cfg.FIG_WIDTH, cfg.FIG_WIDTH * 0.42))
     ax = axes[0]
     ax.plot([0, 1], [0, 1], ls=(0, (4, 3)), lw=1.0, color=INK3, zorder=1, label="perfect calibration")
@@ -6864,8 +7312,7 @@ def fig4_depth_curves(sweep: pd.DataFrame, cfg: Config) -> None:
                                 color=GRID, alpha=0.55, lw=0, zorder=1)
         ticks = [0, 25, 50, 75, 100] if len(cfg.PERCENTILES) > 9 else list(cfg.PERCENTILES)
         ax.set(xlabel="layer percentile", xticks=ticks, ylim=(0.35, 1.0),
-               title=f"{model.replace('qwen2.5-', '').replace('-instruct', '')}"
-                     f" ({MODEL_SPECS[model]['params_b']:.1f}B)")
+               title=f"{short_model_name(model)} ({MODEL_SPECS[model]['params_b']:.1f}B)")
         if k == 0:
             ax.set_ylabel("probe AUROC (calibration split)")
     handles = [Line2D([], [], color=TIER_COLOR[t], lw=2.2, marker="o", mec=SURFACE,
@@ -6911,7 +7358,7 @@ def fig5_accuracy_grid(commitments: dict, cfg: Config) -> None:
     ax.set_xticks(range(len(tiers)))
     ax.set_xticklabels([f"{t}\n{TIER_SPECS[t]['family'][:4]}" for t in tiers])
     ax.set_yticks(range(len(models)))
-    ax.set_yticklabels([m.replace("qwen2.5-", "") for m in models])
+    ax.set_yticklabels([short_model_name(m) for m in models])
     ax.set_title(f"Pilot accuracy per cell (bold = in {cfg.ACCURACY_BAND[0]:.0%}–{cfg.ACCURACY_BAND[1]:.0%} target band; "
                  f"dotted = out-of-band covariate)")
     ax.grid(visible=False)
@@ -6927,6 +7374,8 @@ def fig6_correlations(corr: pd.DataFrame, cfg: Config) -> None:
     """Supplementary — pairwise signal correlation, raw Spearman per cell."""
     apply_style(cfg)
     d = corr[(corr.model != "POOLED") & corr.spearman_raw.notna()]
+    if "thinking_mode" in d.columns:                 # thinking-off panel (the v3 view)
+        d = d[d["thinking_mode"] == "off"]
     if not len(d):
         return
     piv = d.pivot_table(index=["model", "tier"], columns="pair", values="spearman_raw")
@@ -6935,7 +7384,7 @@ def fig6_correlations(corr: pd.DataFrame, cfg: Config) -> None:
     ax.set_xticks(range(piv.shape[1]))
     ax.set_xticklabels(piv.columns, rotation=20, ha="right")
     ax.set_yticks(range(piv.shape[0]))
-    ax.set_yticklabels([f"{m.replace('qwen2.5-', '')}·{t}" for m, t in piv.index], fontsize=6.8)
+    ax.set_yticklabels([f"{short_model_name(m)}·{t}" for m, t in piv.index], fontsize=6.8)
     for i in range(piv.shape[0]):
         for j in range(piv.shape[1]):
             v = piv.values[i, j]
@@ -7011,7 +7460,7 @@ def stage_tables(bank: dict, graded: pd.DataFrame, signals: pd.DataFrame, sweep:
 
     # T3 — parse / grading reliability
     if len(graded):
-        g = graded.groupby(["model", "tier", "variant"]).agg(
+        g = _with_mode(graded).groupby(["model", "tier", "thinking_mode", "variant"]).agg(
             n=("qid", "size"), parse_rate=("parse_ok", "mean"),
             accuracy=("correct", "mean"), resolved_rate=("resolved", "mean")).reset_index()
         export_table(g, "t3_parse_and_accuracy", cfg,
@@ -7026,15 +7475,24 @@ def stage_tables(bank: dict, graded: pd.DataFrame, signals: pd.DataFrame, sweep:
                  "Pairwise Spearman across verbalized formats A/B/C (Gate 2).")
 
     # T6 — H1 / Murphy
-    export_table(pd.DataFrame([{"signal": s, **v} for s, v in h1.get("pooled", {}).items()]),
+    h1_modes = h1.get("by_mode") or {h1.get("thinking_mode", "off"): h1}
+    export_table(pd.DataFrame([{"thinking_mode": m_, "signal": s, **v}
+                               for m_, r_ in h1_modes.items() for s, v in r_.get("pooled", {}).items()]),
                  "t6_h1_murphy_decomposition", cfg,
-                 "Per-signal ECE, Brier and Murphy components on the test split.")
+                 "Per-signal ECE, Brier and Murphy components on the test split (own rows), per thinking mode.")
+    export_table(pd.DataFrame([{"thinking_mode": m_, "signal": s, **v}
+                               for m_, r_ in h1_modes.items()
+                               for s, v in (r_.get("complete_case", {}).get("per_signal", {})).items()]),
+                 "t6b_h1_complete_case", cfg,
+                 "H1 primary: complete-case Murphy reliability/resolution/uncertainty, Brier, ECE (10 and 15 bins).")
 
     # T7 — probe sweep + T8 depth onsets
     export_table(sweep, "t7_probe_sweep", cfg,
                  "Probe AUROC per (cell × layer percentile) with shuffle-null and surface baselines.")
-    if h4.get("available"):
-        export_table(pd.DataFrame(h4["onsets"]), "t8_h4_depth_onsets", cfg,
+    h4_rows = [o for r_ in (h4.get("by_mode") or {h4.get("thinking_mode", "off"): h4}).values()
+               if r_.get("available") for o in r_["onsets"]]
+    if h4_rows:
+        export_table(pd.DataFrame(h4_rows), "t8_h4_depth_onsets", cfg,
                      "Onset percentile (first layer reaching the AUROC gate) per tier and model.")
 
     # T9 — correlations, T10 — Omniscience-Index, T11 — abstention
@@ -7054,14 +7512,22 @@ def stage_tables(bank: dict, graded: pd.DataFrame, signals: pd.DataFrame, sweep:
         export_table(entropy, "t13_semantic_entropy", cfg,
                      "Semantic-entropy cluster statistics per question.")
 
-    # T14 — hypothesis verdict summary
-    export_table(pd.DataFrame([
-        dict(hypothesis="H0", gate="Gate 2", passed=h0.get("gate2_pass"), verdict=h0.get("verdict")),
-        dict(hypothesis="H1", gate="—", passed=h1.get("h1_pass"), verdict=h1.get("verdict")),
-        dict(hypothesis="H2", gate="Gate 1", passed=h2.get("h2_pass"), verdict=h2.get("verdict")),
-        dict(hypothesis="H3", gate="Gate 4", passed=h3.get("h3_pass"), verdict=h3.get("verdict")),
-        dict(hypothesis="H4", gate="Gate 3", passed=h4.get("h4_pass"), verdict=h4.get("verdict")),
-    ]), "t15_hypothesis_verdicts", cfg, "Pre-registered hypothesis verdicts.")
+    # T14 — hypothesis verdict summary, one row per (hypothesis, thinking_mode). H3 is thinking-off
+    # only (pooled row + one row per pair); H5 rows are added in Phase 4b.
+    rows_v = []
+    for hid, gate, res, pass_key in (("H0", "Gate 2", h0, "gate2_pass"), ("H1", "—", h1, "h1_pass"),
+                                     ("H2", "Gate 1", h2, "h2_pass"), ("H4", "Gate 3", h4, "h4_pass")):
+        for m_, r_ in (res.get("by_mode") or {res.get("thinking_mode", "off"): res}).items():
+            rows_v.append(dict(hypothesis=hid, thinking_mode=m_, gate=gate,
+                               passed=r_.get(pass_key), verdict=r_.get("verdict")))
+    rows_v.append(dict(hypothesis="H3", thinking_mode="off", gate="Gate 4",
+                       passed=h3.get("h3_pass"), verdict=h3.get("verdict")))
+    for k_, r_ in (h3.get("pairs") or {}).items():
+        if len(h3["pairs"]) > 1:
+            rows_v.append(dict(hypothesis=f"H3 [{k_}]", thinking_mode="off", gate="Gate 4",
+                               passed=r_.get("h3_pass"), verdict=r_.get("verdict")))
+    rows_v.sort(key=lambda r: (r["hypothesis"], r["thinking_mode"] != "off", r["thinking_mode"]))
+    export_table(pd.DataFrame(rows_v), "t15_hypothesis_verdicts", cfg, "Pre-registered hypothesis verdicts.")
 
 
 # %%
@@ -7129,8 +7595,13 @@ def stage_report(bank: dict, commitments: dict, h0: dict, h1: dict, h2: dict, h3
                  "ragged_by": len(commitments) - len(committed)},
         "questions": {t: len(v) for t, v in bank.items()},
         "gates": gates,
+        # Top level = thinking OFF (v3-shaped); every mode is under hypotheses_by_mode.
         "hypotheses": {"H0": h0.get("verdict"), "H1": h1.get("verdict"), "H2": h2.get("verdict"),
                        "H3": h3.get("verdict"), "H4": h4.get("verdict")},
+        "hypotheses_by_mode": {
+            m_: {hid: ((res.get("by_mode") or {}).get(m_) or {}).get("verdict")
+                 for hid, res in (("H0", h0), ("H1", h1), ("H2", h2), ("H4", h4))}
+            for m_ in sorted({m for res in (h0, h1, h2, h4) for m in (res.get("by_mode") or {})})},
         # Qualifiers that change how a verdict should be read. Gate 3 removes a
         # failing cell's internal signal, which shrinks the grid H1 compares
         # over and the grid H4's depth curves are drawn from; a bare verdict
@@ -7142,6 +7613,7 @@ def stage_report(bank: dict, commitments: dict, h0: dict, h1: dict, h2: dict, h3
             "H2_failing_conjuncts": [k for k, v in (h2.get("conjuncts") or {}).items() if not v],
             "H2_gate3_cells_failing": h2.get("gate3_cells_failing", []),
             "H3_excluded_missing_signal": h3.get("n_excluded_missing_signal"),
+            "H3_pairs_untestable": (h3.get("pooled") or {}).get("untestable", {}),
             "H4_gate3_excluded_cells": h4.get("gate3_excluded_cells", []),
             "H4_coverage_note": h4.get("coverage_note"),
             "internal_cells_skipped": sorted(
@@ -7465,7 +7937,8 @@ def run_pipeline(cfg: Config, judge_cfg: JudgeConfig) -> dict:
                           blocked=(json_read(PATHS["derived"] / "gate3_blocked_cells.json", {})
                                    if "probe" in cfg.STAGES else {}))
 
-    signals, meta = assemble_signals(bank, graded, entropy, sweep, commitments, cfg, gate3=gate3) \
+    signals, meta = assemble_signals(bank, graded, entropy, sweep, commitments, cfg, gate3=gate3,
+                                     trace_meta=load_trace_meta(cfg)) \
         if "calibrate" in cfg.STAGES else (pd.DataFrame(), {"verbal_long": pd.DataFrame()})
 
     # ---- Gate 1 BEFORE the hypothesis tests ------------------------------
@@ -7491,7 +7964,7 @@ def run_pipeline(cfg: Config, judge_cfg: JudgeConfig) -> dict:
                                gate1_pass=judge.get("gate1_pass"), gate3=gate3)
         abst = abstention_split(graded, cfg)
         omni = omniscience_index(graded)
-        h3 = test_h3_base_vs_instruct(signals, abst, cfg)
+        h3 = test_h3_base_vs_instruct(signals, abst, cfg, verbal_long=meta["verbal_long"])
         h4 = test_h4_depth(sweep, cfg, gate3=gate3)
         hlr = hierarchical_regression(signals, cfg, bank=bank)
         popularity = popularity_contrast(signals, graded, cfg)
