@@ -258,11 +258,13 @@ activations/  {model}__{tier}__{thinking_mode}__{tap}.npz     <- tap = pre_think
                                                 (prod500: {model}__{tier}.npz, last prompt token only)
 derived/      graded · entropy · probe_sweep · signals · quadrants
               h0_gate2 · h1_calibration · h2_quadrants · h3_model_delta
-              h4_depth · gate3 · bucket_mapping · compute_ledger
+              h4_depth (+ __post_think) · h5_thinking_effect · gate3 · bucket_mapping · compute_ledger
+              probe_test_scores · gate5_pre_think_identity
 figures/      fig1_calibration · fig2_quadrant · fig4_depth_prediction
               fig5_cell_commitment_grid · fig6_signal_correlations
+              fig7_h5_deltas · fig8_dual_tap_depth
               (png + pdf + .caption.txt)
-tables/       t1..t15 (csv + parquet + tex) + gate1_manual_check_sheet.csv
+tables/       t1..t17 (t16 = H5 thinking effect, t17 = Phase 5A pilot summary; csv + parquet + tex) + gate1_manual_check_sheet.csv
 meta/         provenance · config · final_report · run_log_rows.md
 logs/         events.jsonl
 ```

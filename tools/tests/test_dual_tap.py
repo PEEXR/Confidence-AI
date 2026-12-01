@@ -61,7 +61,7 @@ WANT = {
     "default_probe_view", "pct_unanimous_table", "probe_labels", "class_balance_guard",
     "trace_baseline_auroc", "sample0_traces", "fit_probe", "select_probe_C", "safe_auroc", "stage_probe",
     "check_pre_think_identity", "stage_gate5_identity", "gate3_verdict", "gate3_filter_sweep",
-    "test_h4_depth", "bootstrap_diff_ci", "spearman_with_ci", "internal_scores",
+    "test_h4_depth", "onset_rows", "bootstrap_diff_ci", "spearman_with_ci", "internal_scores",
     "modes_of", "mode_view", "mode_suffix", "run_per_mode_sweep",
 }
 for node in tree.body:

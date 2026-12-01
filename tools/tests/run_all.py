@@ -22,6 +22,7 @@ TESTS = [
     ("test_vllm_backend.py", "reasoning extension Phase 3a — vLLM backend, budget forcing, visible-span logprobs, sample[0] EXTRACT, process separation"),
     ("test_dual_tap.py", "reasoning extension Phase 3b - VLM decoder resolution, dual-tap positions + extraction, per-tap labels/guards/p0, Gate 5.1"),
     ("test_analysis_modes.py", "reasoning extension Phase 4a - analysis keyed on (model, tier, thinking_mode), H1 complete-case, H3 pairs, contamination flag, regression covariates"),
+    ("test_h5.py", "reasoning extension Phase 4b - H5 thinking effect (paired cluster bootstrap, Holm, sensitivities), H4 on post_think, fig7/fig8, t15-t17, Gate 5 block, repetition-loop heuristic"),
 ]
 fails = []
 

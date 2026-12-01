@@ -526,8 +526,10 @@ class Config:
     # Gate 3 and internal_scores), the rest are secondary `probe_sweep` rows.
     # entropy | sample_majority_correct | trace_correct
     PROBE_LABELS: dict = field(default_factory=lambda: {
-        "pre_think": ("entropy", "sample_majority_correct"),
-        "post_think": ("trace_correct", "entropy"),
+        # Phase 4b: both taps carry BOTH shared H5 targets (trace_correct, sample_majority_correct)
+        # so H5d/H5e compare post_think and pre_think on the same label (PLAN_v4 §5.2).
+        "pre_think": ("entropy", "sample_majority_correct", "trace_correct"),
+        "post_think": ("trace_correct", "sample_majority_correct", "entropy"),
     })
     # PLAN_v4 §5.3 class-balance guard: min(n_pos, n_neg) per split, else the cell is skipped + listed.
     PROBE_MIN_CLASS_TRAIN: int = 10
@@ -550,6 +552,20 @@ class Config:
     LABEL_SHUFFLE_REPEATS: int = 20     # null distribution size
     SURFACE_BASELINE: bool = True       # TF-IDF prompt-only control (PLAN §14.1)
     H4_ONSET_RULE: str = "two_consecutive"  # two_consecutive | single_point (PLAN §13)
+    # Phase 4b (PLAN_v4 §6 H5, §7 Gate 5, §9).
+    H5_SENS_BOOTSTRAP: int = 500        # draws per H5 sensitivity analysis (reported, not in the verdict); capped by N_BOOTSTRAP
+    # Repetition-loop heuristic (`is_repetition_loop`): a >= LOOP_MIN_SUBSTR-char substring that
+    # occurs >= LOOP_MIN_REPEATS times inside the last LOOP_TAIL_CHARS chars of a thinking trace.
+    LOOP_TAIL_CHARS: int = 1000
+    LOOP_MIN_SUBSTR: int = 50
+    LOOP_MIN_REPEATS: int = 3
+    # Gate 5 thresholds. The 99% close-token rate is fixed by PLAN_v4 §7; the ones marked [5A]
+    # are frozen after the Phase 5A pilot - None = "pending 5A" (reported, never enforced).
+    GATE5_CLOSE_FOUND_MIN: float = 0.99
+    GATE5_IDENTITY_TOL: "float | None" = None        # [5A] max |on - off| of pre_think activations
+    GATE5_FORCED_CLOSE_MAX: "float | None" = None    # [5A] forced_close_rate above this = budget-dominated
+    GATE5_PARITY_MAE_MAX: "float | None" = None      # [5A] vLLM/HF mean-logprob MAE
+    GATE5_PARITY_SPEARMAN_MIN: "float | None" = None  # [5A] vLLM/HF mean-logprob Spearman
 
     # ------------------------------------------------------- grading -----
     NUMERIC_TOLERANCE: float = 1e-6
@@ -4184,7 +4200,7 @@ def default_probe_view(sweep: pd.DataFrame, thinking_mode: str = "off",
                        tap: str = "pre_think") -> pd.DataFrame:
     """One curve per cell: `tap == "pre_think"` and the PRIMARY label, for one thinking mode
     (default off, which is what v3 had, so H4 and the depth figure stay comparable to prod500).
-    # Phase 4b: H5 (thinking effect) reads `tap="post_think"` rows through this same view."""
+    H4 on post_think and H5f read `tap="post_think"` rows through this same view."""
     if not len(sweep):
         return sweep
     keep = np.ones(len(sweep), dtype=bool)
@@ -4419,6 +4435,14 @@ def safe_auroc(y: np.ndarray, s: np.ndarray) -> float:
     return float(roc_auc_score(y, s))
 
 
+def load_probe_test_scores() -> pd.DataFrame:
+    """`derived/probe_test_scores.parquet` (written by `stage_probe`): per-item TEST-split probe
+    scores at each (cell, thinking_mode, tap, label)'s winning percentile - columns cell, model,
+    tier, thinking_mode, tap, label, qid, y, score, layer_pct, auroc_cal, beats_trace, primary."""
+    p = PATHS["derived"] / "probe_test_scores.parquet"
+    return pd.read_parquet(p) if p.exists() else pd.DataFrame()
+
+
 def stage_probe(bank: dict, graded: pd.DataFrame, entropy: pd.DataFrame,
                 committed: dict, cfg: Config) -> pd.DataFrame:
     """One logistic probe per (cell x thinking_mode x tap x label x percentile). Layer
@@ -4430,6 +4454,7 @@ def stage_probe(bank: dict, graded: pd.DataFrame, entropy: pd.DataFrame,
     Cells that fail the class-balance guard are NOT fitted and are listed in
     `derived/probe_skipped.json` (and logged `probe_skipped_class_imbalance`)."""
     rows = []
+    score_rows: list[dict] = []          # per-item TEST scores at each (cell, tap, label)'s winning percentile
     skipped: list[dict] = []
     gate3_blocked: dict[str, dict] = {}
     split_of = {t: {r["qid"]: r["split"] for r in bank[t]} for t in bank}
@@ -4525,6 +4550,7 @@ def stage_probe(bank: dict, graded: pd.DataFrame, entropy: pd.DataFrame,
                         [traces.get(q, ("", 0.0))[0] for q in qids], [traces.get(q, ("", 0.0))[1] for q in qids],
                         y, np.where(trf)[0], np.where(caf)[0], cfg.SEED)
 
+                sel_scores: dict[int, tuple] = {}     # pct -> (auroc_cal, test row indices, test scores)
                 for pct in cfg.PERCENTILES:
                     X = mats.get(pct)
                     if X is None:
@@ -4554,6 +4580,8 @@ def stage_probe(bank: dict, graded: pd.DataFrame, entropy: pd.DataFrame,
                     null = np.array([x for x in null if np.isfinite(x)])
 
                     auroc_cal = safe_auroc(y[ca_p], s_ca)
+                    if te_p.sum() and np.isfinite(auroc_cal):
+                        sel_scores[pct] = (auroc_cal, np.where(te_p)[0], s_te)
                     lidx = percentile_layers(MODEL_SPECS[model]["layers"], [pct])[pct]
                     rows.append(dict(
                         **ident, primary=bool(primary), family=TIER_SPECS[tier]["family"],
@@ -4577,9 +4605,22 @@ def stage_probe(bank: dict, graded: pd.DataFrame, entropy: pd.DataFrame,
                         probe_C=float(C_sel), probe_C_method=C_meta["method"],
                         probe_C_grid=json.dumps(C_meta["grid"]),
                     ))
+                # Per-item TEST scores at the winning percentile (the one with the highest
+                # calibration AUROC - the rule `internal_scores` and Gate 3 use), so H5d/H5e can
+                # bootstrap AUROC differences over items (the sweep itself keeps only AUROCs).
+                if sel_scores:
+                    wp = max(sel_scores, key=lambda k_: sel_scores[k_][0])
+                    a_cal, ti, st = sel_scores[wp]
+                    beats_tr = bool(np.isfinite(auroc_trace) and a_cal > auroc_trace)
+                    for j_, i_ in enumerate(ti):
+                        score_rows.append(dict(**ident, qid=qids[i_], y=int(y[i_]), score=float(st[j_]),
+                                               layer_pct=int(wp), auroc_cal=float(a_cal),
+                                               beats_trace=beats_tr, primary=bool(primary)))
     df = pd.DataFrame(rows)
     if len(df):
         df.to_parquet(PATHS["derived"] / "probe_sweep.parquet", index=False)
+    if score_rows:
+        pd.DataFrame(score_rows).to_parquet(PATHS["derived"] / "probe_test_scores.parquet", index=False)
     json_write(PATHS["derived"] / "gate3_blocked_cells.json", gate3_blocked)
     json_write(PATHS["derived"] / "probe_skipped.json", skipped)
     LOG.log("probe_sweep", rows=len(df), cells=int(df["cell"].nunique()) if len(df) else 0,
@@ -4988,7 +5029,7 @@ def internal_scores(sweep: pd.DataFrame, bank: dict, graded: pd.DataFrame,
     split_of = {t: {r["qid"]: r["split"] for r in bank[t]} for t in bank}
     skipped: dict[str, str] = {}
     # The internal signal is the PRE-GENERATION reading: the pre_think tap and the primary
-    # label. # Phase 4: H5 needs post_think scores too (a second `internal_*` column).
+    # label. (H5 does not use this column: it reads the per-item test scores `stage_probe` stores.)
     if "tap" in sweep.columns:
         sweep = sweep[sweep["tap"] == "pre_think"]
     if "primary" in sweep.columns:
@@ -5061,7 +5102,9 @@ def load_trace_meta(cfg: Config) -> pd.DataFrame:
                     tt = _first(r.get("thinking_tokens"))
                     rows.append(dict(model=model, tier=tier, thinking_mode=mode, qid=r["qid"],
                                      thinking_tokens=(float(tt) if tt is not None else np.nan),
-                                     forced_close=float(bool(_first(r.get("forced_close", False))))))
+                                     forced_close=float(bool(_first(r.get("forced_close", False)))),
+                                     unexpected_thought_block=float(bool(_first(r.get("unexpected_thought_block", False)))),
+                                     answer_truncated=float(bool(_first(r.get("answer_truncated", False))))))
     return pd.DataFrame(rows)
 
 
@@ -5303,13 +5346,15 @@ def assemble_signals(bank: dict, graded: pd.DataFrame, entropy: pd.DataFrame,
         [item_post_cutoff(MODEL_SPECS.get(m, {}).get("train_cutoff"), y)
          for m, y in zip(base["model"], base["aime_year"])], dtype="boolean")
     if trace_meta is not None and len(trace_meta):
-        tm = trace_meta[KEYS + ["thinking_tokens", "forced_close"]].drop_duplicates(subset=KEYS, keep="first")
+        _tcols = [c for c in ("thinking_tokens", "forced_close", "unexpected_thought_block", "answer_truncated")
+                  if c in trace_meta.columns]
+        tm = trace_meta[KEYS + _tcols].drop_duplicates(subset=KEYS, keep="first")
         n_before = len(base)
         base = base.merge(tm, on=KEYS, how="left", validate="m:1")
         assert len(base) == n_before
-    else:
-        base["thinking_tokens"] = np.nan
-        base["forced_close"] = np.nan
+    for _c in ("thinking_tokens", "forced_close", "unexpected_thought_block", "answer_truncated"):
+        if _c not in base.columns:
+            base[_c] = np.nan
     # thinking off has no trace: 0 tokens, never force-closed (known, not missing).
     _off = base["thinking_mode"] == "off"
     base.loc[_off, "thinking_tokens"] = 0.0
@@ -6118,28 +6163,13 @@ def gate3_filter_sweep(sweep: pd.DataFrame, gate3: "dict | None", cfg: Config,
     return sweep[keys.isin(ok)].copy(), excluded
 
 
-def test_h4_depth(sweep: pd.DataFrame, cfg: Config, gate3: "dict | None" = None,
-                  thinking_mode: "str | None" = None) -> dict:
-    """PLAN §13 H4 — onset percentile (first percentile reaching AUROC >= gate)
-    for retrieval vs reasoning, with a bootstrap CI on the difference.
-
-    Per thinking mode on the `pre_think` tap (the v3-comparable one): the thinking-off result
-    is the top level, every mode is under `by_mode`. Gate 3 verdicts are looked up per
-    (cell, mode, tap). The post_think onsets are Phase 4b (H5f)."""
-    if thinking_mode is None:
-        pre = sweep[sweep["tap"] == "pre_think"] if len(sweep) and "tap" in sweep.columns else sweep
-        modes = modes_of(pre)
-        if len(modes) > 1:
-            return run_per_mode_sweep(test_h4_depth, sweep, modes, cfg, gate3=gate3)
-        thinking_mode = modes[0]
-    sweep, excluded = gate3_filter_sweep(sweep, gate3, cfg, thinking_mode)
-    if not len(sweep):
-        return {"available": False, "gate3_excluded_cells": excluded, "thinking_mode": thinking_mode,
-                "reason": ("every cell failed Gate 3" if excluded else "no probe sweep")}
+def onset_rows(sweep: pd.DataFrame, cfg: Config) -> list[dict]:
+    """One onset record per (model, tier) of an already-filtered probe-sweep view (one curve
+    per cell). Onset = first percentile whose AUROC (calibration) reaches `AUROC_GATE`, under
+    `H4_ONSET_RULE` (two_consecutive: that percentile AND the next one reach it). Shared by H4
+    and H5f so the two use the identical rule."""
     onsets = []
     rule = getattr(cfg, "H4_ONSET_RULE", "two_consecutive")
-    # `sweep` is already the default view (pre_think, primary label, thinking off).
-    # # Phase 4: H5 will need the post_think curves; they are in the unfiltered sweep.
     for (model, tier), g in sweep.groupby(["model", "tier"]):
         g = g.sort_values("layer_pct").reset_index(drop=True)
         onset_row = None
@@ -6167,9 +6197,36 @@ def test_h4_depth(sweep: pd.DataFrame, cfg: Config, gate3: "dict | None" = None,
                                              and "layer_type" in onset_row.index else None),
                            reached=reached,
                            asymptote=float(g["auroc_cal"].max())))
+    return onsets
+
+
+def test_h4_depth(sweep: pd.DataFrame, cfg: Config, gate3: "dict | None" = None,
+                  thinking_mode: "str | None" = None, tap: str = "pre_think") -> dict:
+    """PLAN §13 H4 — onset percentile (first percentile reaching AUROC >= gate)
+    for retrieval vs reasoning, with a bootstrap CI on the difference.
+
+    Per thinking mode: the thinking-off result is the top level, every mode is under `by_mode`.
+    `tap="pre_think"` (default) is the v3-comparable result; `tap="post_think"` (PLAN_v4 §6 H4,
+    secondary) runs the same estimator on the post_think primary-label curves and writes
+    `h4_depth[__<mode>]__post_think.json` / `h4_onsets...__post_think.parquet`. Gate 3 verdicts
+    are looked up per (cell, mode, tap)."""
+    tap_sfx = "" if tap == "pre_think" else f"__{tap}"
+    if thinking_mode is None:
+        pre = sweep[sweep["tap"] == tap] if len(sweep) and "tap" in sweep.columns else sweep
+        modes = modes_of(pre)
+        if len(modes) > 1:
+            return run_per_mode_sweep(test_h4_depth, sweep, modes, cfg, gate3=gate3, tap=tap)
+        thinking_mode = modes[0]
+    sweep, excluded = gate3_filter_sweep(sweep, gate3, cfg, thinking_mode, tap)
+    if not len(sweep):
+        return {"available": False, "gate3_excluded_cells": excluded, "thinking_mode": thinking_mode, "tap": tap,
+                "reason": ("every cell failed Gate 3" if excluded else "no probe sweep")}
+    rule = getattr(cfg, "H4_ONSET_RULE", "two_consecutive")
+    # `sweep` is already the default view (this tap, primary label, this thinking mode).
+    onsets = onset_rows(sweep, cfg)
     odf = pd.DataFrame(onsets)
     odf["thinking_mode"] = thinking_mode
-    odf.to_parquet(PATHS["derived"] / f"h4_onsets{mode_suffix(thinking_mode)}.parquet", index=False)
+    odf.to_parquet(PATHS["derived"] / f"h4_onsets{mode_suffix(thinking_mode)}{tap_sfx}.parquet", index=False)
     ret = odf[(odf.family == "retrieval") & odf.reached]["onset"].values
     rea = odf[(odf.family == "reasoning") & odf.reached]["onset"].values
     delta = bootstrap_diff_ci(rea, ret, np.mean, cfg.N_BOOTSTRAP, cfg.BOOTSTRAP_CI, cfg.SEED) \
@@ -6223,8 +6280,9 @@ def test_h4_depth(sweep: pd.DataFrame, cfg: Config, gate3: "dict | None" = None,
             f"{len(excluded)} cell(s) excluded for failing Gate 3 — the depth curves are "
             f"computed over {out['n_cells']} cells, not the full committed grid: {excluded}")
     out["thinking_mode"] = thinking_mode
-    json_write(PATHS["derived"] / f"h4_depth{mode_suffix(thinking_mode)}.json", out)
-    LOG.log("h4", pass_=out["h4_pass"], thinking_mode=thinking_mode, ret=out["mean_onset_retrieval"],
+    out["tap"] = tap
+    json_write(PATHS["derived"] / f"h4_depth{mode_suffix(thinking_mode)}{tap_sfx}.json", out)
+    LOG.log("h4", pass_=out["h4_pass"], thinking_mode=thinking_mode, tap=tap, ret=out["mean_onset_retrieval"],
             rea=out["mean_onset_reasoning"], gate3_excluded=len(excluded))
     return out
 
@@ -6542,6 +6600,729 @@ def hierarchical_regression(signals: pd.DataFrame, cfg: Config,
     json_write(PATHS["derived"] / "hierarchical_regression.json", out)
     LOG.log("hlr", method=out.get("method"), n=out["n"])
     return out
+
+
+# ---- H5, the thinking effect (PLAN_v4 §6): paired on - off, cluster bootstrap ----------------
+
+
+def holm_adjust(pvals: Sequence[float]) -> list[float]:
+    """Holm step-down adjusted p-values (monotone, capped at 1). NaN entries are ignored for
+    the family size m and stay NaN."""
+    p = np.asarray(list(pvals), dtype=float)
+    out = np.full(len(p), np.nan)
+    ok = np.where(np.isfinite(p))[0]
+    if not len(ok):
+        return out.tolist()
+    order = ok[np.argsort(p[ok], kind="stable")]
+    m, running = len(order), 0.0
+    for rank, i in enumerate(order):
+        running = max(running, min(1.0, (m - rank) * p[i]))
+        out[i] = running
+    return out.tolist()
+
+
+def _avg_rank(x: np.ndarray) -> np.ndarray:
+    """Average (tie-aware) ranks, 1-based; plain numpy, ~5x faster than `scipy.stats.rankdata`
+    on the small arrays a bootstrap loop feeds it."""
+    x = np.asarray(x, dtype=float)
+    n = len(x)
+    order = np.argsort(x, kind="mergesort")
+    xs = x[order]
+    flag = np.empty(n, dtype=bool)
+    flag[:1] = True
+    flag[1:] = xs[1:] != xs[:-1]
+    starts = np.flatnonzero(flag)
+    ends = np.append(starts[1:], n)
+    avg = (starts + 1 + ends) / 2.0
+    ranks = np.empty(n)
+    ranks[order] = avg[np.cumsum(flag) - 1]
+    return ranks
+
+
+def _auroc_fast(y: np.ndarray, s: np.ndarray) -> float:
+    """Rank-based AUROC (Mann-Whitney U); NaN when a class is absent. Used inside bootstrap loops."""
+    y = np.asarray(y)
+    n1 = int((y == 1).sum())
+    n0 = len(y) - n1
+    if n1 == 0 or n0 == 0:
+        return float("nan")
+    r = _avg_rank(s)
+    return float((r[y == 1].sum() - n1 * (n1 + 1) / 2.0) / (n1 * n0))
+
+
+def _rank_corr(a: np.ndarray, b: np.ndarray) -> float:
+    if len(a) < 3 or np.ptp(a) == 0 or np.ptp(b) == 0:
+        return float("nan")
+    return float(np.corrcoef(_avg_rank(a), _avg_rank(b))[0, 1])
+
+
+def is_repetition_loop(trace: "str | None", tail_chars: int = 1000, min_substr: int = 50,
+                       min_repeats: int = 3) -> bool:
+    """Repetition-loop heuristic for a thinking trace (PLAN_v4 §9 `loop_rate`): True iff some
+    `min_substr`-character substring (not all whitespace) occurs at least `min_repeats` times
+    (overlaps allowed - a short period repeated is a loop too) inside the last `tail_chars`
+    characters of the trace. Defaults are the `Config.LOOP_*` knobs (1000 / 50 / 3).
+    Deliberately conservative: ordinary prose or a derivation that restates one formula twice
+    does not trip it; a model stuck re-emitting a sentence does."""
+    if not trace:
+        return False
+    tail = trace[-int(tail_chars):]
+    k = int(min_substr)
+    if len(tail) < k:
+        return False
+    seen: dict[str, int] = {}
+    for i in range(len(tail) - k + 1):
+        w = tail[i:i + k]
+        if not w.strip():
+            continue
+        seen[w] = seen.get(w, 0) + 1
+        if seen[w] >= int(min_repeats):
+            return True
+    return False
+
+
+def loop_rate_table(cfg: Config) -> dict[tuple, float]:
+    """(model, tier, thinking_mode) -> share of that cell's thinking-ON sample[0] traces that
+    `is_repetition_loop` flags (NaN when a cell has no non-empty trace). Reads the raw SAMPLE records."""
+    out: dict[tuple, float] = {}
+    for model in cfg.active_models():
+        if "on" not in cfg.thinking_modes_for(model):
+            continue
+        for tier in cfg.active_tiers():
+            tr = [t_ for t_, _ in sample0_traces(model, tier, "on").values() if t_]
+            if tr:
+                out[(model, tier, "on")] = float(np.mean([is_repetition_loop(
+                    t_, cfg.LOOP_TAIL_CHARS, cfg.LOOP_MIN_SUBSTR, cfg.LOOP_MIN_REPEATS) for t_ in tr]))
+    return out
+
+
+def _cluster_boot(units: list[dict], stat_fn: Callable, n_boot: int, ci: float, seed: int
+                  ) -> "tuple[dict, np.ndarray] | tuple[None, None]":
+    """Cluster bootstrap of an unweighted mean of per-unit statistics.
+
+    `units`: dicts with `cid` (int cluster id per row, here an item = (tier, qid)) plus the
+    arrays `stat_fn(unit, idx)` reads. One draw resamples the cluster universe of the call with
+    replacement and gives EVERY unit the rows of the drawn clusters, so the same item is drawn
+    for all models together in a pooled call. Units whose statistic is NaN in a draw (too few
+    rows / a class absent) are left out of that draw's mean. p = two-sided bootstrap p-value:
+    2 * min(P*(d <= 0), P*(d >= 0)) with +1 smoothing, capped at 1 (consistent with the
+    percentile CI: p < 1 - ci  <=>  the CI excludes 0, up to smoothing)."""
+    units = [u for u in units if len(u["cid"])]
+    if not units:
+        return None, None
+    universe = np.unique(np.concatenate([u["cid"] for u in units]))
+    n_u = len(universe)
+    pos_list = []
+    for u in units:
+        pos = np.full(n_u, -1, dtype=np.int64)
+        pos[np.searchsorted(universe, u["cid"])] = np.arange(len(u["cid"]))
+        pos_list.append(pos)
+
+    def agg(idx_of: Callable[[int], np.ndarray]) -> float:
+        vals = [stat_fn(u, idx_of(k)) for k, u in enumerate(units)]
+        vals = [v for v in vals if np.isfinite(v)]
+        return float(np.mean(vals)) if vals else float("nan")
+
+    point = agg(lambda k: np.arange(len(units[k]["cid"])))
+    rng = np.random.default_rng(seed)
+    draws = np.empty(int(n_boot))
+    for b in range(int(n_boot)):
+        cl = rng.integers(0, n_u, n_u)
+        draws[b] = agg(lambda k: (lambda r: r[r >= 0])(pos_list[k][cl]))
+    return _boot_summary(point, draws, ci, n_clusters=int(n_u), n_units=len(units),
+                         n_rows=int(sum(len(u["cid"]) for u in units))), draws
+
+
+def _boot_summary(point: float, draws: np.ndarray, ci: float, **extra) -> dict:
+    d = draws[np.isfinite(draws)]
+    out = {"delta": float(point), "lo": float("nan"), "hi": float("nan"), "p": float("nan"),
+           "n_boot_valid": int(d.size), **extra}
+    if d.size >= 20 and np.isfinite(point):
+        q = (1 - ci) / 2
+        out["lo"], out["hi"] = float(np.percentile(d, 100 * q)), float(np.percentile(d, 100 * (1 - q)))
+        p_lo, p_hi = (np.sum(d <= 0) + 1) / (d.size + 1), (np.sum(d >= 0) + 1) / (d.size + 1)
+        out["p"] = float(min(1.0, 2 * min(p_lo, p_hi)))
+    return out
+
+
+def _contrast(a: "np.ndarray | None", b: "np.ndarray | None", pa: float, pb: float, ci: float) -> "dict | None":
+    """Reasoning - retrieval contrast from two INDEPENDENT bootstrap draw vectors."""
+    if a is None or b is None or not (np.isfinite(pa) and np.isfinite(pb)):
+        return None
+    n = min(len(a), len(b))
+    return _boot_summary(pa - pb, a[:n] - b[:n], ci)
+
+
+def _h5_estimates(signals: pd.DataFrame, verbal_long: "pd.DataFrame | None", scores: pd.DataFrame,
+                  sweep: pd.DataFrame, gate3: "dict | None", cfg: Config, models: list[str], *,
+                  n_boot: int, drop: "set | frozenset" = frozenset(), tiers: "Sequence[str] | None" = None,
+                  families: Sequence[str] = ("reasoning", "retrieval"), skipped: Sequence[dict] = (),
+                  include_f: bool = True) -> dict:
+    """All H5 estimates for one set of paired items. Returns
+    {"est": {(subtest, scope, family): summary}, "excluded": [...], "beats_trace": {...}} where
+    `scope` is "pooled" or a model name, `family` is reasoning / retrieval, and a "contrast"
+    family holds reasoning - retrieval. Sub-tests: H5a, H5b, H5c, H5d, H5e_trace_correct,
+    H5e_sample_majority_correct (combined into H5e by `test_h5`), H5f."""
+    ci, MIN_N = cfg.BOOTSTRAP_CI, 10
+    cid_of: dict[tuple, int] = {}
+
+    def cid(t, q):
+        return cid_of.setdefault((t, q), len(cid_of))
+
+    fam_of = {t: TIER_SPECS[t]["family"] for t in TIER_SPECS}
+    sg = signals[signals["model"].isin(models)]
+    all_tiers = [t for t in sorted(set(sg["tier"])) if t in fam_of and (tiers is None or t in tiers)]
+    by = {k: g.set_index("qid") for k, g in sg.groupby(["model", "tier", "thinking_mode"])}
+    excluded: list[dict] = []
+    units: dict[tuple, dict[str, list]] = {}      # (subtest, family) -> {model: [unit, ...]}
+    beats: dict[tuple, list] = {}                 # (subtest, family, model) -> [beats_trace of post_think(on)]
+    skip_idx = {(s_.get("model"), s_.get("tier"), s_.get("thinking_mode"), s_.get("tap"), s_.get("label"))
+                for s_ in skipped if s_.get("reason") == "class_imbalance"}
+    bins = cfg.MURPHY_BINS
+
+    def add(sub, m, t, u):
+        units.setdefault((sub, fam_of[t]), {}).setdefault(m, []).append(u)
+
+    def no(sub, m, t, reason):
+        excluded.append({"subtest": sub, "model": m, "tier": t, "reason": reason})
+
+    def pair_sig(m, t, cols, split=None):
+        a, b = by.get((m, t, "on")), by.get((m, t, "off"))
+        if a is None or b is None:
+            return None
+        if split:
+            a, b = a[a["split"] == split], b[b["split"] == split]
+        common = a.index.intersection(b.index)
+        A, B = a.loc[common, cols], b.loc[common, cols]
+        ok = (A.notna().all(axis=1) & B.notna().all(axis=1)).to_numpy()
+        keep = [q for q, o in zip(common, ok) if o and (m, t, q) not in drop]
+        return A.loc[keep].astype(float), B.loc[keep].astype(float), keep
+
+    def g3_valid(m, t, mode, tap):
+        # Validity part of Gate 3 only (clean activations + p0 negative control), NOT the signal
+        # part (AUROC >= gate): conditioning an AUROC difference on both AUROCs clearing a gate
+        # would select on the outcome.
+        if not cfg.GATE3_ENFORCE:
+            return True
+        v = (gate3 or {}).get(gate3_key(cell_id(m, t), mode, tap))
+        return bool(v and v.get("activations_clean") and v.get("p0_neg_control_pass"))
+
+    if gate3 is None and cfg.GATE3_ENFORCE and (len(scores) or len(sweep)):
+        raise RuntimeError("test_h5: GATE3_ENFORCE is on but no Gate 3 verdict was supplied. "
+                           "Pass gate3=gate3_verdict(...), or set GATE3_ENFORCE=False deliberately.")
+
+    # ---- H5a accuracy, H5b verbal resolution (signals) ---------------------------------------
+    for m in models:
+        for t in all_tiers:
+            pr = pair_sig(m, t, ["correct"])
+            if pr is None or len(pr[2]) < MIN_N:
+                no("H5a", m, t, "missing_pair_rows" if pr is None else "too_few_paired_items")
+            else:
+                A, B, keep = pr
+                add("H5a", m, t, {"cid": np.array([cid(t, q) for q in keep]),
+                                  "d": A["correct"].to_numpy() - B["correct"].to_numpy()})
+            pr = pair_sig(m, t, ["correct", "verbal_cal"], split="test")
+            if pr is None or len(pr[2]) < MIN_N:
+                no("H5b", m, t, "missing_pair_rows" if pr is None else "too_few_paired_items_or_verbal_excluded")
+            else:
+                A, B, keep = pr
+                add("H5b", m, t, {"cid": np.array([cid(t, q) for q in keep]),
+                                  "p_on": A["verbal_cal"].to_numpy(), "y_on": A["correct"].to_numpy(),
+                                  "p_off": B["verbal_cal"].to_numpy(), "y_off": B["correct"].to_numpy()})
+
+    # ---- H5c format agreement (verbal_long, agreement subset) --------------------------------
+    if verbal_long is not None and len(verbal_long):
+        vl = verbal_long[verbal_long["is_agreement"].astype(bool) & verbal_long["verbal_raw"].notna()
+                         & verbal_long["variant"].isin(["A", "B", "C"])]
+        wide = vl.pivot_table(index=["model", "tier", "thinking_mode", "qid"], columns="variant",
+                              values="verbal_raw", aggfunc="first")
+        wide = wide.dropna(subset=[c for c in ("A", "B", "C") if c in wide.columns])
+        for m in models:
+            for t in all_tiers:
+                try:
+                    a, b = wide.xs((m, t, "on")), wide.xs((m, t, "off"))
+                except KeyError:
+                    no("H5c", m, t, "missing_pair_rows")
+                    continue
+                common = [q for q in a.index.intersection(b.index) if (m, t, q) not in drop]
+                if len(common) < MIN_N or not {"A", "B", "C"} <= set(a.columns) & set(b.columns):
+                    no("H5c", m, t, "too_few_paired_items")
+                    continue
+                u = {"cid": np.array([cid(t, q) for q in common])}
+                for v in ("A", "B", "C"):
+                    u[f"{v}_on"], u[f"{v}_off"] = a.loc[common, v].to_numpy(float), b.loc[common, v].to_numpy(float)
+                add("H5c", m, t, u)
+    else:
+        no("H5c", "*", "*", "no_verbal_long")
+
+    # ---- H5d / H5e probe AUROCs (per-item TEST scores at the winning percentile) --------------
+    if len(scores):
+        sc = scores[scores["qid"].notna()]
+        sidx = {k: g.drop_duplicates("qid").set_index("qid")
+                for k, g in sc.groupby(["model", "tier", "thinking_mode", "tap", "label"])}
+        for m in models:
+            for t in all_tiers:
+                def get(mode, tap, label):
+                    return sidx.get((m, t, mode, tap, label))
+
+                def why(mode, tap, label):
+                    if (m, t, mode, tap, label) in skip_idx:
+                        return "class_imbalance_skip"
+                    return "gate3_invalid" if not g3_valid(m, t, mode, tap) else "no_probe_scores"
+                # H5d: post_think(on) - post_think(off), trace_correct
+                a, b = get("on", "post_think", "trace_correct"), get("off", "post_think", "trace_correct")
+                if a is None or b is None or not (g3_valid(m, t, "on", "post_think") and g3_valid(m, t, "off", "post_think")):
+                    no("H5d", m, t, why("on", "post_think", "trace_correct") if a is None or not g3_valid(m, t, "on", "post_think")
+                       else why("off", "post_think", "trace_correct"))
+                else:
+                    common = [q for q in a.index.intersection(b.index) if (m, t, q) not in drop]
+                    if len(common) < MIN_N:
+                        no("H5d", m, t, "too_few_paired_items")
+                    else:
+                        add("H5d", m, t, {"cid": np.array([cid(t, q) for q in common]),
+                                          "y_on": a.loc[common, "y"].to_numpy(int), "s_on": a.loc[common, "score"].to_numpy(float),
+                                          "y_off": b.loc[common, "y"].to_numpy(int), "s_off": b.loc[common, "score"].to_numpy(float)})
+                        beats.setdefault(("H5d", fam_of[t], m), []).append(bool(a["beats_trace"].iloc[0]))
+                # H5e: post_think(on) - pre_think(on), same target
+                for label in ("trace_correct", "sample_majority_correct"):
+                    sub = f"H5e_{label}"
+                    a, b = get("on", "post_think", label), get("on", "pre_think", label)
+                    if a is None or b is None or not (g3_valid(m, t, "on", "post_think") and g3_valid(m, t, "on", "pre_think")):
+                        no(sub, m, t, why("on", "post_think", label) if a is None or not g3_valid(m, t, "on", "post_think")
+                           else why("on", "pre_think", label))
+                        continue
+                    common = [q for q in a.index.intersection(b.index) if (m, t, q) not in drop]
+                    if len(common) < MIN_N:
+                        no(sub, m, t, "too_few_paired_items")
+                        continue
+                    add(sub, m, t, {"cid": np.array([cid(t, q) for q in common]),
+                                    "y": a.loc[common, "y"].to_numpy(int),
+                                    "s_post": a.loc[common, "score"].to_numpy(float),
+                                    "s_pre": b.loc[common, "score"].to_numpy(float)})
+                    beats.setdefault((sub, fam_of[t], m), []).append(bool(a["beats_trace"].iloc[0]))
+    else:
+        no("H5d", "*", "*", "no_probe_test_scores")
+        no("H5e", "*", "*", "no_probe_test_scores")
+
+    # ---- statistic functions ------------------------------------------------------------------
+    def st_mean(u, idx):
+        return float(np.mean(u["d"][idx])) if len(idx) >= MIN_N else float("nan")
+
+    def st_res(u, idx):
+        if len(idx) < MIN_N:
+            return float("nan")
+        return (murphy_decomposition(u["p_on"][idx], u["y_on"][idx], bins)["resolution"]
+                - murphy_decomposition(u["p_off"][idx], u["y_off"][idx], bins)["resolution"])
+
+    def st_agree(u, idx):
+        if len(idx) < MIN_N:
+            return float("nan")
+        r = []
+        for a_, b_ in (("A", "B"), ("A", "C"), ("B", "C")):
+            r.append(_rank_corr(u[f"{a_}_on"][idx], u[f"{b_}_on"][idx])
+                     - _rank_corr(u[f"{a_}_off"][idx], u[f"{b_}_off"][idx]))
+        r = [x for x in r if np.isfinite(x)]
+        return float(np.mean(r)) if r else float("nan")
+
+    def st_d(u, idx):
+        return (_auroc_fast(u["y_on"][idx], u["s_on"][idx]) - _auroc_fast(u["y_off"][idx], u["s_off"][idx])
+                if len(idx) >= MIN_N else float("nan"))
+
+    def st_e(u, idx):
+        return (_auroc_fast(u["y"][idx], u["s_post"][idx]) - _auroc_fast(u["y"][idx], u["s_pre"][idx])
+                if len(idx) >= MIN_N else float("nan"))
+
+    stat_of = {"H5a": st_mean, "H5b": st_res, "H5c": st_agree, "H5d": st_d,
+               "H5e_trace_correct": st_e, "H5e_sample_majority_correct": st_e}
+    est: dict[tuple, dict] = {}
+    draws: dict[tuple, np.ndarray] = {}
+    for sub, fn in stat_of.items():
+        for fam in families:
+            by_model = units.get((sub, fam), {})
+            for scope in ["pooled"] + sorted(by_model):
+                us = [u for ms in by_model.values() for u in ms] if scope == "pooled" else by_model[scope]
+                if scope == "pooled" and len(by_model) < 1:
+                    continue
+                seed = cfg.SEED + sum(map(ord, f"{sub}|{scope}|{fam}")) % 100003
+                res, dr = _cluster_boot(us, fn, n_boot, ci, seed)
+                if res is None:
+                    continue
+                if sub in ("H5d", "H5e_trace_correct", "H5e_sample_majority_correct"):
+                    ms = [m for m in by_model] if scope == "pooled" else [scope]
+                    flags = [f for m_ in ms for f in beats.get((sub, fam, m_), [])]
+                    res["beats_trace"] = bool(flags) and all(flags)
+                est[(sub, scope, fam)] = res
+                draws[(sub, scope, fam)] = dr
+    # reasoning - retrieval contrast
+    if "reasoning" in families and "retrieval" in families:
+        for sub in stat_of:
+            for scope in {k[1] for k in est if k[0] == sub}:
+                a, b = est.get((sub, scope, "reasoning")), est.get((sub, scope, "retrieval"))
+                if a and b:
+                    c = _contrast(draws[(sub, scope, "reasoning")], draws[(sub, scope, "retrieval")],
+                                  a["delta"], b["delta"], ci)
+                    if c:
+                        est[(sub, scope, "contrast")] = c
+
+    # ---- H5f onset depth: post_think(on) vs pre_think(on), shared target trace_correct ---------
+    if include_f:
+        cells: dict[str, dict[str, dict[str, float]]] = {}      # family -> model -> {tier: delta_onset}
+        onsets_all: list[dict] = []
+        if len(sweep) and {"tap", "label", "thinking_mode"} <= set(sweep.columns):
+            for m in models:
+                for t in all_tiers:
+                    got = {}
+                    for tap in ("pre_think", "post_think"):
+                        v = sweep[(sweep["model"] == m) & (sweep["tier"] == t) & (sweep["thinking_mode"] == "on")
+                                  & (sweep["tap"] == tap) & (sweep["label"] == "trace_correct")]
+                        if not len(v) or not g3_valid(m, t, "on", tap):
+                            got[tap] = None
+                            continue
+                        got[tap] = onset_rows(v, cfg)[0]
+                    if got["pre_think"] is None or got["post_think"] is None:
+                        no("H5f", m, t, "gate3_invalid_or_no_probe_rows")
+                        continue
+                    onsets_all.append({"model": m, "tier": t, "family": fam_of[t],
+                                       "onset_pre_think": got["pre_think"]["onset"],
+                                       "onset_post_think": got["post_think"]["onset"],
+                                       "reached_pre_think": got["pre_think"]["reached"],
+                                       "reached_post_think": got["post_think"]["reached"]})
+                    if got["pre_think"]["reached"] and got["post_think"]["reached"]:
+                        cells.setdefault(fam_of[t], {}).setdefault(m, {})[t] = (
+                            got["post_think"]["onset"] - got["pre_think"]["onset"])
+                    else:
+                        no("H5f", m, t, "onset_not_reached_in_one_tap")
+        else:
+            no("H5f", "*", "*", "no_probe_sweep")
+        fdraws: dict[tuple, np.ndarray] = {}
+        for fam in families:
+            by_model = cells.get(fam, {})
+            for scope in ["pooled"] + sorted(by_model):
+                vals = (np.array([v for ms in by_model.values() for v in ms.values()]) if scope == "pooled"
+                        else np.array(list(by_model[scope].values())))
+                if len(vals) < 2:
+                    if len(vals):
+                        est[("H5f", scope, fam)] = {"delta": float(vals.mean()), "lo": float("nan"), "hi": float("nan"),
+                                                    "p": float("nan"), "n_clusters": int(len(vals)), "n_units": int(len(vals)),
+                                                    "n_boot_valid": 0}
+                    continue
+                rng = np.random.default_rng(cfg.SEED + sum(map(ord, f"H5f|{scope}|{fam}")) % 100003)
+                dr = np.array([vals[rng.integers(0, len(vals), len(vals))].mean() for _ in range(int(n_boot))])
+                est[("H5f", scope, fam)] = _boot_summary(float(vals.mean()), dr, ci, n_clusters=int(len(vals)),
+                                                         n_units=int(len(vals)))
+                fdraws[("H5f", scope, fam)] = dr
+        if "reasoning" in families and "retrieval" in families:
+            for scope in {k[1] for k in est if k[0] == "H5f"}:
+                a, b = est.get(("H5f", scope, "reasoning")), est.get(("H5f", scope, "retrieval"))
+                if a and b:
+                    c = _contrast(fdraws.get(("H5f", scope, "reasoning")), fdraws.get(("H5f", scope, "retrieval")),
+                                  a["delta"], b["delta"], ci)
+                    if c:
+                        est[("H5f", scope, "contrast")] = c
+    else:
+        onsets_all = []
+    return {"est": est, "excluded": excluded, "onsets": onsets_all}
+
+
+def _h5_rows(est: dict, cfg: Config) -> list[dict]:
+    """Flat per (scope, family, subtest) records with Holm adjustment WITHIN each (scope, family)
+    over H5a-H5f. H5e is the intersection of its two shared targets: it passes only if both do,
+    its p is the larger of the two, and its reported CI is the weaker target's."""
+    alpha = 1.0 - cfg.BOOTSTRAP_CI
+    subs = ("H5a", "H5b", "H5c", "H5d", "H5e", "H5f")
+    direction = {"H5a": 1, "H5b": 1, "H5c": 1, "H5d": 1, "H5e": 1, "H5f": -1}
+    ret_pred = {"H5a": "ci_includes_0", "H5b": "no_improvement", "H5c": None, "H5d": "ci_includes_0",
+                "H5e": "ci_includes_0", "H5f": None}
+    scopes = sorted({k[1] for k in est if isinstance(k, tuple)}, key=lambda s_: (s_ != "pooled", s_))
+    rows: list[dict] = []
+    for scope in scopes:
+        for fam in ("reasoning", "retrieval", "contrast"):
+            recs = {}
+            for sub in subs:
+                if sub == "H5e":
+                    parts = [est.get((f"H5e_{lb}", scope, fam)) for lb in ("trace_correct", "sample_majority_correct")]
+                    parts = [p_ for p_ in parts if p_]
+                    if len(parts) < 2:
+                        e = None
+                    else:
+                        weak = max(parts, key=lambda p_: (p_["p"] if np.isfinite(p_["p"]) else 2.0))
+                        e = {**weak, "p": float(max(p_["p"] for p_ in parts)) if all(np.isfinite(p_["p"]) for p_ in parts) else float("nan"),
+                             "targets": {lb: p_ for lb, p_ in zip(("trace_correct", "sample_majority_correct"), parts)},
+                             "beats_trace": all(p_.get("beats_trace", False) for p_ in parts),
+                             "n_clusters": min(p_.get("n_clusters", 0) for p_ in parts)}
+                else:
+                    e = est.get((sub, scope, fam))
+                if e is not None:
+                    recs[sub] = e
+            adj = dict(zip(recs, holm_adjust([r["p"] for r in recs.values()])))
+            for sub, e in recs.items():
+                d = direction[sub]
+                lo, hi, dl = e["lo"], e["hi"], e["delta"]
+
+                def ok_dir(x):               # a bootstrap summary's CI excludes 0 in the predicted direction
+                    return bool(np.isfinite(x["lo"]) and (x["lo"] > 0 if d > 0 else x["hi"] < 0))
+
+                def bad_dir(x):
+                    return bool(np.isfinite(x["lo"]) and (x["hi"] < 0 if d > 0 else x["lo"] > 0))
+                tg = list(e["targets"].values()) if "targets" in e else [e]
+                ci_ok, ci_bad = all(ok_dir(x) for x in tg), all(bad_dir(x) for x in tg)
+                needs_trace = sub in ("H5d", "H5e")
+                ph = adj.get(sub, float("nan"))
+                row = dict(scope=scope, model=(scope if scope != "pooled" else "pooled"), family=fam, subtest=sub,
+                           delta=dl, lo=lo, hi=hi, p=e["p"], p_holm=ph,
+                           n_items=int(e.get("n_clusters", 0)), n_units=int(e.get("n_units", 0)),
+                           direction={"H5e": "post>pre", "H5f": "earlier"}.get(sub, "on>off"),
+                           ci_excludes_0_predicted=ci_ok, ci_excludes_0_wrong=ci_bad,
+                           beats_trace=(bool(e.get("beats_trace")) if needs_trace else None))
+                if fam == "reasoning":
+                    row["passes"] = bool(ci_ok and np.isfinite(ph) and ph < alpha and (e.get("beats_trace", False) or not needs_trace))
+                    row["wrong_direction"] = bool(ci_bad and np.isfinite(ph) and ph < alpha)
+                else:
+                    row["passes"] = None
+                    row["wrong_direction"] = None
+                if fam == "retrieval":
+                    rp = ret_pred[sub]
+                    row["retrieval_prediction_met"] = (None if rp is None else
+                                                       (not (np.isfinite(lo) and lo > 0)) if rp == "no_improvement"
+                                                       else (not (np.isfinite(lo) and (lo > 0 or hi < 0))))
+                else:
+                    row["retrieval_prediction_met"] = None
+                rows.append(row)
+    return rows
+
+
+def test_h5(signals: pd.DataFrame, sweep: pd.DataFrame, cfg: Config, gate3: "dict | None" = None,
+            verbal_long: "pd.DataFrame | None" = None, scores: "pd.DataFrame | None" = None,
+            skipped: "Sequence[dict] | None" = None, hlr: "dict | None" = None) -> dict:
+    """PLAN_v4 §6 H5 - the thinking effect. Paired item-level on - off Delta on the same (model,
+    item), IT/Qwen models only, items with valid rows in BOTH modes only.
+
+    Sub-tests (per model, per tier family - reasoning C2-C4 / retrieval R1-R3 - and pooled over
+    models; the pooled reasoning rows drive the verdict):
+      H5a accuracy (`correct`, i.e. cfg.GROUND_TRUTH_VARIANT with the canonical-verbal fallback,
+          ALL splits)            H5b verbal Murphy resolution (`verbal_cal`, canonical format, TEST)
+      H5c H0 format agreement (mean of the A-B, A-C, B-C Spearman rho on the agreement subset)
+      H5d probe AUROC post_think(on) - post_think(off), label trace_correct (TEST, winning percentile)
+      H5e probe AUROC post_think(on) - pre_think(on) on BOTH trace_correct and sample_majority_correct
+      H5f onset depth Delta = onset(post_think, on) - onset(pre_think, on), shared target
+          trace_correct, `H4_ONSET_RULE`; unit = (model, tier) CELL (as H4); negative = earlier.
+    Estimator: cluster bootstrap over items (cluster = (tier, qid), so a pooled draw takes the same
+    item for every model), `cfg.N_BOOTSTRAP` draws seeded from `cfg.SEED`; pooled / per-model
+    statistics are unweighted means of per-(model, tier) statistics. p-values = two-sided bootstrap
+    p; Holm over H5a-H5f within each (scope, family). A sub-test passes when its CI on the reasoning
+    tiers excludes 0 in the predicted direction AND its Holm-adjusted p < 1 - BOOTSTRAP_CI (H5d/H5e
+    also need the post_think probe to beat the trace-length + trace-TF-IDF baseline in every cell
+    entering). Verdict: supported iff >= 1 pooled-reasoning sub-test passes and none passes in the wrong
+    direction; falsified iff (not supported and) no pooled-reasoning CI excludes 0 in the predicted
+    direction, or the reasoning-minus-retrieval contrast CI includes 0 for every sub-test; else not
+    supported. Sensitivity analyses (reported, not in the verdict) and the hierarchical regression's
+    `thinking_mode` coefficient are attached. Writes `derived/h5_thinking_effect.json`."""
+    skipped = list(skipped) if skipped is not None else (json_read(PATHS["derived"] / "probe_skipped.json", []) or [])
+    scores = scores if scores is not None else load_probe_test_scores()
+    all_models = sorted(set(signals["model"])) if len(signals) else []
+    models, excluded_models = [], []
+    for m in all_models:
+        if not MODEL_SPECS.get(m, {}).get("supports_thinking", False):
+            excluded_models.append({"model": m, "reason": "no thinking mode (PT checkpoint)"})
+        elif not {"on", "off"} <= set(signals.loc[signals["model"] == m, "thinking_mode"]):
+            excluded_models.append({"model": m, "reason": "only one thinking mode present"})
+        else:
+            models.append(m)
+    if not models:
+        out = {"available": False, "reason": "no IT/Qwen model has both thinking modes", "excluded_models": excluded_models,
+               "verdict": "H5 untestable - no model with paired thinking on/off rows", "h5_pass": None}
+        json_write(PATHS["derived"] / "h5_thinking_effect.json", out)
+        return out
+    n_boot = int(cfg.N_BOOTSTRAP)
+    main = _h5_estimates(signals, verbal_long, scores, sweep, gate3, cfg, models, n_boot=n_boot, skipped=skipped)
+    rows = _h5_rows(main["est"], cfg)
+    alpha = 1.0 - cfg.BOOTSTRAP_CI
+    pooled_rea = [r for r in rows if r["scope"] == "pooled" and r["family"] == "reasoning"]
+    pooled_con = [r for r in rows if r["scope"] == "pooled" and r["family"] == "contrast"]
+    passes = [r["subtest"] for r in pooled_rea if r["passes"]]
+    wrong = [r["subtest"] for r in pooled_rea if r["wrong_direction"]]
+    any_pred_ci = any(r["ci_excludes_0_predicted"] for r in pooled_rea)
+    contrast_indist = bool(pooled_con) and not any(np.isfinite(r["lo"]) and (r["lo"] > 0 or r["hi"] < 0) for r in pooled_con)
+    clause_a, clause_b = bool(pooled_rea) and not any_pred_ci, contrast_indist
+    if not pooled_rea:
+        verdict, h5_pass = "H5 untestable - no pooled reasoning-tier estimate", None
+    elif passes and not wrong:
+        verdict = (f"H5 supported - {', '.join(passes)} pass(es) on reasoning tiers (Holm-adjusted)"
+                   + ("; caveat: reasoning and retrieval deltas are statistically indistinguishable"
+                      if contrast_indist else ""))
+        h5_pass = True
+    elif clause_a or clause_b:
+        verdict = ("H5 falsified - " + ("no reasoning-tier CI excludes 0 in the predicted direction"
+                                        if clause_a else "reasoning and retrieval deltas are indistinguishable")
+                   + (f" (and {', '.join(wrong)} passed in the WRONG direction)" if wrong else ""))
+        h5_pass = False
+    else:
+        verdict = ("H5 not supported - " + (f"{', '.join(wrong)} pass in the wrong direction" if wrong else
+                   "predicted-direction CIs exist but none survives Holm correction / the trace baseline"))
+        h5_pass = False
+
+    # ---- sensitivity analyses (reasoning family only; reported, not in the verdict) -----------
+    nb_s = min(n_boot, int(cfg.H5_SENS_BOOTSTRAP))
+    sg_on = signals[signals["thinking_mode"] == "on"]
+    keyed = lambda df: set(zip(df["model"], df["tier"], df["qid"]))                     # noqa: E731
+    sens_defs: dict[str, dict] = {}
+    if "forced_close" in signals.columns:
+        sens_defs["forced_close_false_only"] = {"drop": keyed(sg_on[sg_on["forced_close"] == 1]), "tiers": None}
+    if "unexpected_thought_block" in signals.columns:
+        gem = [m for m in models if MODEL_SPECS.get(m, {}).get("arch_family") == "gemma4_swa_global"]
+        ub = signals[signals["model"].isin(gem) & (signals["unexpected_thought_block"] == 1)]
+        sens_defs["gemma_excl_unexpected_thought_block"] = {"drop": keyed(ub), "tiers": None, "models": gem}
+    if "is_post_cutoff" in signals.columns and "C4" in set(signals["tier"]):
+        c4 = sg_on[sg_on["tier"] == "C4"]
+        for lab, flag in (("C4_post_cutoff", True), ("C4_pre_cutoff", False)):
+            keep_ = (c4["is_post_cutoff"].astype("boolean") == flag).fillna(False).astype(bool)
+            dd = keyed(c4[~keep_])
+            sens_defs[f"{lab}_descriptive"] = {"drop": dd, "tiers": ("C4",)}
+    sens: dict[str, dict] = {}
+    for name, sd in sens_defs.items():
+        ms = sd.get("models") or models
+        if not ms:
+            continue
+        r_ = _h5_estimates(signals, verbal_long, scores, sweep, gate3, cfg, ms, n_boot=nb_s, drop=sd["drop"],
+                           tiers=sd["tiers"], families=("reasoning",), skipped=skipped, include_f=False)
+        sens[name] = {"n_boot": nb_s, "rows": [
+            {k: r[k] for k in ("scope", "subtest", "delta", "lo", "hi", "p", "n_items", "ci_excludes_0_predicted")}
+            for r in _h5_rows(r_["est"], cfg) if r["family"] == "reasoning"]}
+
+    hl = {"available": False}
+    if hlr and hlr.get("available") and "thinking_mode" in (hlr.get("params") or {}):
+        k = "thinking_mode"
+        hl = {"available": True, "method": hlr.get("method"), "coef": hlr["params"][k],
+              "pvalue": (hlr.get("pvalues") or {}).get(k), "sd": (hlr.get("sd") or {}).get(k),
+              "ci": (hlr.get("conf_int") or {}).get(k),
+              "note": "log-odds of a correct answer, thinking on vs off, adjusted for signals and covariates "
+                      "(correctness model; not a paired H5 statistic)"}
+    elif hlr is not None:
+        hl = {"available": False, "reason": (hlr.get("covariates_dropped") or {}).get("thinking_mode")
+              or hlr.get("reason") or "thinking_mode not in the fitted model"}
+
+    out = {"available": True, "models": models, "excluded_models": excluded_models, "alpha": alpha,
+           "n_boot": n_boot, "ci": cfg.BOOTSTRAP_CI, "rows": rows,
+           "pass": {r["subtest"]: r["passes"] for r in pooled_rea},
+           "wrong_direction": wrong, "passing_subtests": passes,
+           "falsification": {"no_reasoning_ci_in_predicted_direction": clause_a,
+                             "reasoning_retrieval_indistinguishable": clause_b},
+           "h5_pass": h5_pass, "verdict": verdict,
+           "excluded_cells": main["excluded"],
+           "class_balance_skipped_cells": [s_ for s_ in skipped if s_.get("reason") == "class_imbalance"],
+           "onsets": main["onsets"],
+           "sensitivity": sens, "hierarchical_regression_thinking_mode": hl,
+           "estimator": {"unit": "cluster = (tier, qid); pooled/per-model = unweighted mean of per-(model, tier) statistics",
+                         "p_value": "two-sided bootstrap p, +1 smoothed", "holm": "within (scope, family) over H5a-H5f",
+                         "H5e": "intersection of trace_correct and sample_majority_correct (p = max)",
+                         "H5f": "unit = (model, tier) cell; pass = reasoning CI < 0 (earlier); gap-shrink (contrast) reported",
+                         "gate3": "validity part only (clean activations, p0 control)"}}
+    json_write(PATHS["derived"] / "h5_thinking_effect.json", out)
+    LOG.log("h5", verdict=verdict, passing=passes, wrong=wrong, models=models, excluded_cells=len(main["excluded"]))
+    return out
+
+
+# ---- Phase 5A pilot summary (PLAN_v4 §9) and the Gate 5 block (§7) --------------------------
+
+
+def pilot_summary(signals: pd.DataFrame, sweep: pd.DataFrame, cfg: Config, *,
+                  skipped: "Sequence[dict] | None" = None, pct_unan: "dict | None" = None,
+                  verbal_long: "pd.DataFrame | None" = None,
+                  loop_rates: "dict | None" = None) -> pd.DataFrame:
+    """`t17_pilot_summary`: one row per (model, tier, thinking_mode) - accuracy and in_band,
+    forced_close_rate, answer_truncated_rate, loop_rate (`loop_rate_table`: share of thinking-on
+    sample[0] traces `is_repetition_loop` flags), unexpected_thought_block_rate,
+    pct_unanimous, class-balance-guard skips, p0 AUROC per tap (calibration, primary label),
+    Gemma PT distinct Format-B verbal values (PT rows only), mean thinking_tokens.
+    The logprob-parity columns are NaN placeholders: vLLM / HF parity is measured on GPU in
+    Phase 5A and written into these columns then."""
+    cols = ["model", "tier", "thinking_mode", "n", "accuracy", "in_band", "forced_close_rate",
+            "answer_truncated_rate", "loop_rate", "unexpected_thought_block_rate", "pct_unanimous",
+            "n_class_balance_skips", "p0_auroc_pre_think", "p0_auroc_post_think",
+            "pt_distinct_format_b", "mean_thinking_tokens",
+            "logprob_parity_mae", "logprob_parity_spearman"]        # parity: filled in Phase 5A (GPU)
+    if not len(signals):
+        return pd.DataFrame(columns=cols)
+    skipped = list(skipped or [])
+    pct_unan = pct_unan or {}
+    loop_rates = loop_rates or {}
+    p0 = {}
+    if len(sweep) and {"tap", "layer_pct", "auroc_cal"} <= set(sweep.columns):
+        sw = sweep[(sweep["layer_pct"] == 0)]
+        if "primary" in sw.columns:
+            sw = sw[sw["primary"].astype(bool)]
+        for r in sw.itertuples():
+            p0[(r.model, r.tier, getattr(r, "thinking_mode", "off"), r.tap)] = float(r.auroc_cal)
+
+    def _mean(g, c):
+        return float(pd.to_numeric(g[c], errors="coerce").mean()) if c in g.columns and g[c].notna().any() else float("nan")
+    rows = []
+    for (m, t, mode), g in signals.groupby(["model", "tier", "thinking_mode"]):
+        pt_nd = float("nan")
+        if not MODEL_SPECS.get(m, {}).get("supports_thinking", True) and verbal_long is not None and len(verbal_long):
+            vb = verbal_long[(verbal_long["model"] == m) & (verbal_long["variant"] == "B") & verbal_long["bucket"].notna()]
+            pt_nd = float(vb["bucket"].nunique())
+        rows.append(dict(
+            model=m, tier=t, thinking_mode=mode, n=int(len(g)), accuracy=_mean(g, "correct"),
+            in_band=(g["in_band"].iloc[0] if "in_band" in g.columns else np.nan),
+            forced_close_rate=_mean(g, "forced_close"), answer_truncated_rate=_mean(g, "answer_truncated"),
+            loop_rate=float(loop_rates.get((m, t, mode), float("nan"))),
+            unexpected_thought_block_rate=_mean(g, "unexpected_thought_block"),
+            pct_unanimous=float(pct_unan.get(f"{m}|{t}|{mode}", float("nan"))),
+            n_class_balance_skips=int(sum(1 for s_ in skipped if s_.get("reason") == "class_imbalance"
+                                          and s_.get("model") == m and s_.get("tier") == t
+                                          and s_.get("thinking_mode") == mode)),
+            p0_auroc_pre_think=p0.get((m, t, mode, "pre_think"), float("nan")),
+            p0_auroc_post_think=p0.get((m, t, mode, "post_think"), float("nan")),
+            pt_distinct_format_b=pt_nd, mean_thinking_tokens=_mean(g, "thinking_tokens"),
+            logprob_parity_mae=float("nan"), logprob_parity_spearman=float("nan")))
+    return pd.DataFrame(rows, columns=cols)
+
+
+def gate5_report(signals: pd.DataFrame, cfg: Config, identity: "dict | None" = None) -> dict:
+    """Gate 5 block (PLAN_v4 §7). Thresholds marked [5A] are Config knobs defaulting to None and
+    are reported as "pending 5A" until frozen; the 99% close-token rate is fixed by the plan.
+    1. pre_think identity across modes (`derived/gate5_pre_think_identity.json`)
+    2. close token found in >= GATE5_CLOSE_FOUND_MIN of thinking-on rows, forced-close rows
+       counting as found (the pipeline inserted the token); a row is "not found" when it carries
+       `unexpected_thought_block` (no close token where one was required)
+    3. vLLM / HF logprob parity - measured on GPU in 5A (placeholder)
+    4. forced_close_rate per cell; cells above GATE5_FORCED_CLOSE_MAX are budget-dominated."""
+    pending = "pending 5A"
+    ident = identity if identity is not None else (json_read(PATHS["derived"] / "gate5_pre_think_identity.json", {}) or {})
+    tol = cfg.GATE5_IDENTITY_TOL
+    id_cells = {c: {"n": v.get("n"), "max_abs_diff": v.get("max_abs_diff_overall"),
+                    "within_tolerance": (None if tol is None or v.get("max_abs_diff_overall") is None
+                                         else bool(v["max_abs_diff_overall"] <= tol))}
+                for c, v in ident.items()}
+    on = signals[signals["thinking_mode"] == "on"] if len(signals) else signals
+    close_cells, forced_cells = {}, {}
+    overall = None
+    if len(on) and "unexpected_thought_block" in on.columns and on["unexpected_thought_block"].notna().any():
+        known = on[on["unexpected_thought_block"].notna()]
+        overall = float(1.0 - (known["unexpected_thought_block"] == 1).mean())
+        for (m, t), g in known.groupby(["model", "tier"]):
+            close_cells[cell_id(m, t)] = float(1.0 - (g["unexpected_thought_block"] == 1).mean())
+    if len(on) and "forced_close" in on.columns:
+        for (m, t), g in on.groupby(["model", "tier"]):
+            if g["forced_close"].notna().any():
+                forced_cells[cell_id(m, t)] = float(pd.to_numeric(g["forced_close"], errors="coerce").mean())
+    fmax = cfg.GATE5_FORCED_CLOSE_MAX
+    return {
+        "pre_think_identity": {"tolerance": tol if tol is not None else pending, "cells": id_cells,
+                               "all_within_tolerance": (None if tol is None or not id_cells
+                                                        else all(v["within_tolerance"] for v in id_cells.values()))},
+        "close_token_found": {"target": cfg.GATE5_CLOSE_FOUND_MIN, "overall_rate": overall,
+                              "per_cell": close_cells,
+                              "pass": None if overall is None else bool(overall >= cfg.GATE5_CLOSE_FOUND_MIN)},
+        "forced_close_rate": {"per_cell": forced_cells, "budget_dominated_threshold": fmax if fmax is not None else pending,
+                              "budget_dominated_cells": (pending if fmax is None
+                                                         else sorted(c for c, r in forced_cells.items() if r > fmax))},
+        "logprob_parity": {"status": pending, "mae": None, "spearman": None,
+                           "mae_max": cfg.GATE5_PARITY_MAE_MAX if cfg.GATE5_PARITY_MAE_MAX is not None else pending,
+                           "spearman_min": (cfg.GATE5_PARITY_SPEARMAN_MIN if cfg.GATE5_PARITY_SPEARMAN_MIN is not None
+                                            else pending)},
+    }
 
 
 def popularity_contrast(signals: pd.DataFrame, graded: pd.DataFrame, cfg: Config,
@@ -7417,8 +8198,116 @@ def fig6_correlations(corr: pd.DataFrame, cfg: Config) -> None:
              "Supplementary — raw-score rank correlation between the three signals per cell.")
 
 
+def fig7_h5_deltas(h5: dict, cfg: Config) -> None:
+    """Figure 7 - H5 paired deltas (thinking on - off; H5e: post_think - pre_think; H5f: onset
+    post_think - pre_think, negative = earlier) with 95% CIs per model and pooled, reasoning vs
+    retrieval side by side, zero line."""
+    apply_style(cfg)
+    if not (h5 or {}).get("available") or not h5.get("rows"):
+        return
+    rows = pd.DataFrame(h5["rows"])
+    scopes = ["pooled"] + [m for m in h5.get("models", []) if m in set(rows["scope"])]
+    titles = {"H5a": "H5a accuracy", "H5b": "H5b verbal resolution", "H5c": "H5c format agreement (rho)",
+              "H5d": "H5d AUROC post(on) - post(off)", "H5e": "H5e AUROC post(on) - pre(on)",
+              "H5f": "H5f onset depth post - pre (pct)"}
+    fig, axes = plt.subplots(2, 3, figsize=(cfg.FIG_WIDTH, cfg.FIG_WIDTH * 0.62), squeeze=False)
+    colors = {"reasoning": PALETTE[1], "retrieval": PALETTE[0]}
+    offs = {"reasoning": 0.13, "retrieval": -0.13}
+    for ax, sub in zip(axes.ravel(), titles):
+        ax.axhline(0, color=INK3, lw=0.9, ls=(0, (4, 3)), zorder=1)
+        for fam in ("retrieval", "reasoning"):
+            g = rows[(rows["subtest"] == sub) & (rows["family"] == fam)].set_index("scope")
+            for i, sc in enumerate(scopes):
+                if sc not in g.index or not np.isfinite(g.loc[sc, "delta"]):
+                    continue
+                d, lo, hi = g.loc[sc, "delta"], g.loc[sc, "lo"], g.loc[sc, "hi"]
+                err = None if not (np.isfinite(lo) and np.isfinite(hi)) else [[max(d - lo, 0)], [max(hi - d, 0)]]
+                ax.errorbar(i + offs[fam], d, yerr=err, fmt="o", color=colors[fam], mec=SURFACE, mew=0.8,
+                            capsize=2.2, elinewidth=1.2, zorder=3)
+        ax.set_xticks(range(len(scopes)))
+        ax.set_xticklabels(["pooled" if s_ == "pooled" else short_model_name(s_) for s_ in scopes],
+                           rotation=35, ha="right")
+        ax.set_title(titles[sub], fontsize=8.4)
+        ax.grid(axis="x", visible=False)
+    fig.legend(handles=[Line2D([], [], color=colors[f], marker="o", ls="", mec=SURFACE, label=f)
+                        for f in ("reasoning", "retrieval")], loc="lower center", ncol=2, bbox_to_anchor=(0.5, -0.04))
+    fig.tight_layout()
+    save_fig(fig, "fig7_h5_deltas", cfg,
+             "Figure 7 - H5 thinking effect: paired delta with 95% cluster-bootstrap CI per model and pooled, "
+             "reasoning (C2-C4) vs retrieval (R1-R3) tiers. Predicted: reasoning deltas above 0 (H5f: below 0, "
+             "an earlier onset), retrieval deltas near 0. H5d/H5e are probe AUROC differences on the test split; "
+             "H5f is a per-cell onset difference.")
+
+
+def fig8_dual_tap_depth(sweep: pd.DataFrame, cfg: Config, gate3: "dict | None" = None) -> None:
+    """Figure 8 - probe AUROC vs depth percentile, pre_think vs post_think, thinking ON, label
+    trace_correct (the shared H5 target), one panel per model x tier family. Thin lines = tiers,
+    thick = family mean; squares mark full / global-attention layers, circles the rest."""
+    apply_style(cfg)
+    if not len(sweep) or not {"tap", "label", "thinking_mode"} <= set(sweep.columns):
+        return
+    sw = sweep[(sweep["thinking_mode"] == "on") & (sweep["label"] == "trace_correct")]
+    if gate3 and cfg.GATE3_ENFORCE:
+        ok = {k for k, v in gate3.items() if v.get("activations_clean") and v.get("p0_neg_control_pass")}
+        sw = sw[[gate3_key(c, "on", t) in ok for c, t in zip(sw["cell"], sw["tap"])]]
+    models = [m for m in cfg.active_models() if m in set(sw["model"])]
+    if not models:
+        return
+    fams = ("reasoning", "retrieval")
+    fig, axes = plt.subplots(len(fams), len(models), figsize=(cfg.FIG_WIDTH, cfg.FIG_WIDTH * 0.5),
+                             sharey=True, sharex=True, squeeze=False)
+    tap_col = {"pre_think": PALETTE[0], "post_think": PALETTE[1]}
+    full_types = ("full", "global")
+    for r, fam in enumerate(fams):
+        for c, m in enumerate(models):
+            ax = axes[r][c]
+            ax.axhline(0.5, color=INK3, lw=0.8, ls=(0, (4, 3)), zorder=1)
+            ax.axhline(cfg.AUROC_GATE, color=GRID, lw=1.0, zorder=1)
+            for tap in ("pre_think", "post_think"):
+                g = sw[(sw["model"] == m) & (sw["tap"] == tap)
+                       & (sw["tier"].map(lambda t_: TIER_SPECS[t_]["family"]) == fam)]
+                if not len(g):
+                    continue
+                for _, gt in g.groupby("tier"):
+                    gt = gt.sort_values("layer_pct")
+                    ax.plot(gt["layer_pct"], gt["auroc_cal"], color=tap_col[tap], lw=0.8, alpha=0.35, zorder=2)
+                mean = g.groupby("layer_pct")["auroc_cal"].mean().reset_index()
+                if "layer_type" in g.columns:
+                    lt = g.groupby("layer_pct")["layer_type"].first()
+                    mean["lt"] = mean["layer_pct"].map(lt)
+                else:
+                    mean["lt"] = None
+                ax.plot(mean["layer_pct"], mean["auroc_cal"], color=tap_col[tap], lw=1.8, zorder=3)
+                sq = mean["lt"].isin(full_types)
+                ax.scatter(mean.loc[sq, "layer_pct"], mean.loc[sq, "auroc_cal"], marker="s", s=22,
+                           color=tap_col[tap], edgecolor=SURFACE, linewidth=0.7, zorder=4)
+                ax.scatter(mean.loc[~sq, "layer_pct"], mean.loc[~sq, "auroc_cal"], marker="o", s=16,
+                           color=tap_col[tap], edgecolor=SURFACE, linewidth=0.7, zorder=4)
+            if r == 0:
+                ax.set_title(short_model_name(m), fontsize=8.4)
+            if c == 0:
+                ax.set_ylabel(f"{fam}\nprobe AUROC")
+            if r == len(fams) - 1:
+                ax.set_xlabel("layer percentile")
+            ax.set(ylim=(0.35, 1.0))
+    handles = [Line2D([], [], color=tap_col[t], lw=2, label=t) for t in ("pre_think", "post_think")]
+    handles += [Line2D([], [], color=INK2, marker="s", ls="", ms=5, label="full / global layer"),
+                Line2D([], [], color=INK2, marker="o", ls="", ms=4, label="linear / sliding / embedding")]
+    fig.legend(handles=handles, loc="lower center", ncol=4, bbox_to_anchor=(0.5, -0.05))
+    fig.tight_layout()
+    save_fig(fig, "fig8_dual_tap_depth", cfg,
+             "Figure 8 - probe AUROC (calibration split) vs layer percentile for the two taps, thinking on, "
+             "label trace_correct, per model and tier family (thick = tier mean, thin = tiers; squares mark "
+             "full / global-attention layers). Predicted under H5f: on reasoning tiers post_think reaches the "
+             "AUROC gate earlier than pre_think; retrieval tiers show no such shift.")
+
+
 def stage_figures(signals: pd.DataFrame, sweep: pd.DataFrame, h1: dict, h3: dict,
-                  abst: dict, corr: pd.DataFrame, commitments: dict, cfg: Config) -> None:
+                  abst: dict, corr: pd.DataFrame, commitments: dict, cfg: Config, *,
+                  h5: "dict | None" = None, sweep_all: "pd.DataFrame | None" = None,
+                  gate3: "dict | None" = None) -> None:
+    """`sweep` is the Gate-3-filtered default view (fig4); fig8 reads the FULL sweep (`sweep_all`:
+    both taps, thinking on) and applies the Gate 3 validity filter itself."""
     for fn, args in (
         (fig1_calibration, (signals, h1, cfg)),
         (fig2_quadrant, (cfg, abst)),
@@ -7426,6 +8315,8 @@ def stage_figures(signals: pd.DataFrame, sweep: pd.DataFrame, h1: dict, h3: dict
         (fig4_depth_curves, (sweep, cfg)),
         (fig5_accuracy_grid, (commitments, cfg)),
         (fig6_correlations, (corr, cfg)),
+        (fig7_h5_deltas, (h5 or {}, cfg)),
+        (fig8_dual_tap_depth, (sweep_all if sweep_all is not None else pd.DataFrame(), cfg, gate3)),
     ):
         try:
             fn(*args)
@@ -7459,7 +8350,8 @@ def export_table(df: pd.DataFrame, name: str, cfg: Config, caption: str = "",
 def stage_tables(bank: dict, graded: pd.DataFrame, signals: pd.DataFrame, sweep: pd.DataFrame,
                  entropy: pd.DataFrame, corr: pd.DataFrame, commitments: dict, h0: dict,
                  h1: dict, h2: dict, h3: dict, h4: dict, abst: dict, omni: pd.DataFrame,
-                 cfg: Config) -> None:
+                 cfg: Config, *, h4_post: "dict | None" = None, h5: "dict | None" = None,
+                 pilot: "pd.DataFrame | None" = None) -> None:
     # T1 — dataset composition
     export_table(pd.DataFrame([
         dict(tier=t, label=TIER_SPECS[t]["label"], family=TIER_SPECS[t]["family"],
@@ -7530,22 +8422,51 @@ def stage_tables(bank: dict, graded: pd.DataFrame, signals: pd.DataFrame, sweep:
         export_table(entropy, "t13_semantic_entropy", cfg,
                      "Semantic-entropy cluster statistics per question.")
 
-    # T14 — hypothesis verdict summary, one row per (hypothesis, thinking_mode). H3 is thinking-off
-    # only (pooled row + one row per pair); H5 rows are added in Phase 4b.
+    # T14 — hypothesis verdict summary, one row per (hypothesis, thinking_mode, tap). H3 is thinking-off
+    # only (pooled row + one row per pair). H4 has a pre_think row per mode (the v3-comparable one) and a
+    # secondary post_think row per mode; H5 is one row (on vs off) plus one per sub-test (pooled reasoning).
     rows_v = []
-    for hid, gate, res, pass_key in (("H0", "Gate 2", h0, "gate2_pass"), ("H1", "—", h1, "h1_pass"),
-                                     ("H2", "Gate 1", h2, "h2_pass"), ("H4", "Gate 3", h4, "h4_pass")):
+    for hid, gate, res, pass_key, tap_ in (("H0", "Gate 2", h0, "gate2_pass", ""), ("H1", "—", h1, "h1_pass", ""),
+                                           ("H2", "Gate 1", h2, "h2_pass", ""),
+                                           ("H4", "Gate 3", h4, "h4_pass", "pre_think"),
+                                           ("H4", "Gate 3", h4_post or {}, "h4_pass", "post_think")):
+        if not res:
+            continue
         for m_, r_ in (res.get("by_mode") or {res.get("thinking_mode", "off"): res}).items():
-            rows_v.append(dict(hypothesis=hid, thinking_mode=m_, gate=gate,
+            rows_v.append(dict(hypothesis=hid, thinking_mode=m_, tap=tap_, gate=gate,
                                passed=r_.get(pass_key), verdict=r_.get("verdict")))
-    rows_v.append(dict(hypothesis="H3", thinking_mode="off", gate="Gate 4",
+    rows_v.append(dict(hypothesis="H3", thinking_mode="off", tap="pre_think", gate="Gate 4",
                        passed=h3.get("h3_pass"), verdict=h3.get("verdict")))
     for k_, r_ in (h3.get("pairs") or {}).items():
         if len(h3["pairs"]) > 1:
-            rows_v.append(dict(hypothesis=f"H3 [{k_}]", thinking_mode="off", gate="Gate 4",
+            rows_v.append(dict(hypothesis=f"H3 [{k_}]", thinking_mode="off", tap="pre_think", gate="Gate 4",
                                passed=r_.get("h3_pass"), verdict=r_.get("verdict")))
-    rows_v.sort(key=lambda r: (r["hypothesis"], r["thinking_mode"] != "off", r["thinking_mode"]))
+    if h5:
+        rows_v.append(dict(hypothesis="H5", thinking_mode="on-off", tap="", gate="Gate 5",
+                           passed=h5.get("h5_pass"), verdict=h5.get("verdict")))
+        for r_ in h5.get("rows", []):
+            if r_["scope"] == "pooled" and r_["family"] == "reasoning":
+                rows_v.append(dict(
+                    hypothesis=f"H5 [{r_['subtest']}]", thinking_mode="on-off",
+                    tap={"H5d": "post_think", "H5e": "post_think vs pre_think", "H5f": "post_think vs pre_think"}.get(r_["subtest"], ""),
+                    gate="Gate 5", passed=r_["passes"],
+                    verdict=(f"delta {r_['delta']:.3f} [{r_['lo']:.3f}, {r_['hi']:.3f}], Holm p {r_['p_holm']:.3g}"
+                             if np.isfinite(r_["delta"]) and np.isfinite(r_["lo"]) else "not estimable")))
+    rows_v.sort(key=lambda r: (r["hypothesis"], r["thinking_mode"] != "off", r["thinking_mode"], r["tap"]))
     export_table(pd.DataFrame(rows_v), "t15_hypothesis_verdicts", cfg, "Pre-registered hypothesis verdicts.")
+
+    # T16 — H5 per model x tier family x sub-test; T17 — Phase 5A pilot summary (PLAN_v4 §9)
+    if h5 and h5.get("rows"):
+        t16 = pd.DataFrame(h5["rows"])
+        t16 = t16[["model", "family", "subtest", "delta", "lo", "hi", "p", "p_holm", "passes", "n_items", "n_units",
+                   "beats_trace", "wrong_direction", "retrieval_prediction_met"]].rename(
+                       columns={"lo": "ci_lo", "hi": "ci_hi", "passes": "pass"})
+        export_table(t16, "t16_h5_thinking_effect", cfg,
+                     "H5 thinking effect: paired delta, 95% cluster-bootstrap CI, p, Holm-adjusted p (within model x "
+                     "family over H5a-H5f) and pass flag, per model and pooled, reasoning vs retrieval vs contrast.")
+    if pilot is not None and len(pilot):
+        export_table(pilot, "t17_pilot_summary", cfg,
+                     "Phase 5A pilot summary per (model, tier, thinking mode); logprob-parity columns are filled in Phase 5A.")
 
 
 # %%
@@ -7571,7 +8492,9 @@ def compute_ledger(cfg: Config) -> pd.DataFrame:
 
 def stage_report(bank: dict, commitments: dict, h0: dict, h1: dict, h2: dict, h3: dict,
                  h4: dict, gate3: dict, judge: dict, sanity: dict, hlr: dict, cfg: Config,
-                 popularity: "dict | None" = None, matched: "dict | None" = None) -> dict:
+                 popularity: "dict | None" = None, matched: "dict | None" = None,
+                 h5: "dict | None" = None, h4_post: "dict | None" = None,
+                 gate5: "dict | None" = None) -> dict:
     ledger = compute_ledger(cfg)
     total_h = float(ledger["gpu_hours"].sum()) if len(ledger) else 0.0
     committed = [k for k, v in commitments.items() if v["committed"]]
@@ -7604,6 +8527,8 @@ def stage_report(bank: dict, commitments: dict, h0: dict, h1: dict, h2: dict, h3
             "enforced": cfg.GATE3_ENFORCE,
         },
         "gate4_model_comparison": {"pass": h3.get("h3_pass"), "available": h3.get("available")},
+        # PLAN_v4 §7. Thresholds marked [5A] read "pending 5A" until the pilot freezes them.
+        "gate5_thinking_pipeline": gate5 or {"status": "not evaluated (no thinking-on signals)"},
     }
     report = {
         "provenance": PROV,
@@ -7615,7 +8540,12 @@ def stage_report(bank: dict, commitments: dict, h0: dict, h1: dict, h2: dict, h3
         "gates": gates,
         # Top level = thinking OFF (v3-shaped); every mode is under hypotheses_by_mode.
         "hypotheses": {"H0": h0.get("verdict"), "H1": h1.get("verdict"), "H2": h2.get("verdict"),
-                       "H3": h3.get("verdict"), "H4": h4.get("verdict")},
+                       "H3": h3.get("verdict"), "H4": h4.get("verdict"),
+                       "H4_post_think": (h4_post or {}).get("verdict"), "H5": (h5 or {}).get("verdict")},
+        "h5": {k: (h5 or {}).get(k) for k in ("available", "h5_pass", "passing_subtests", "wrong_direction",
+                                               "falsification", "models", "excluded_models",
+                                               "hierarchical_regression_thinking_mode")},
+        "h5_excluded_cells": (h5 or {}).get("excluded_cells", []),
         "hypotheses_by_mode": {
             m_: {hid: ((res.get("by_mode") or {}).get(m_) or {}).get("verdict")
                  for hid, res in (("H0", h0), ("H1", h1), ("H2", h2), ("H4", h4))}
@@ -7634,6 +8564,7 @@ def stage_report(bank: dict, commitments: dict, h0: dict, h1: dict, h2: dict, h3
             "H3_pairs_untestable": (h3.get("pooled") or {}).get("untestable", {}),
             "H4_gate3_excluded_cells": h4.get("gate3_excluded_cells", []),
             "H4_coverage_note": h4.get("coverage_note"),
+            "H4_post_think_gate3_excluded_cells": (h4_post or {}).get("gate3_excluded_cells", []),
             "internal_cells_skipped": sorted(
                 (json_read(PATHS["derived"] / "internal_gate3_skipped.json", {}) or {})),
         },
@@ -7971,10 +8902,10 @@ def run_pipeline(cfg: Config, judge_cfg: JudgeConfig) -> dict:
         judge["manual"] = manual
         judge["gate1_pass"] = combined_gate1(judge, manual, cfg)
 
-    h0 = h1 = h2 = h3 = h4 = hlr = {}
+    h0 = h1 = h2 = h3 = h4 = h4_post = h5 = hlr = gate5 = {}
     popularity = matched = {}
     abst = {"by_category": {}, "per_cell": {}}
-    corr, omni = pd.DataFrame(), pd.DataFrame()
+    corr, omni, pilot = pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
     if "stats" in cfg.STAGES and len(signals):
         h0 = test_h0_format_agreement(meta["verbal_long"], cfg)
         h1 = test_h1_signal_calibration(signals, cfg)
@@ -7983,8 +8914,15 @@ def run_pipeline(cfg: Config, judge_cfg: JudgeConfig) -> dict:
         abst = abstention_split(graded, cfg)
         omni = omniscience_index(graded)
         h3 = test_h3_base_vs_instruct(signals, abst, cfg, verbal_long=meta["verbal_long"])
-        h4 = test_h4_depth(sweep, cfg, gate3=gate3)
+        # H4 on both taps: pre_think is the v3-comparable result, post_think the secondary one.
+        h4_by_tap = {tap_: test_h4_depth(sweep, cfg, gate3=gate3, tap=tap_) for tap_ in TAPS}
+        h4, h4_post = h4_by_tap["pre_think"], h4_by_tap["post_think"]
         hlr = hierarchical_regression(signals, cfg, bank=bank)
+        h5 = test_h5(signals, sweep, cfg, gate3=gate3, verbal_long=meta["verbal_long"], hlr=hlr)
+        gate5 = gate5_report(signals, cfg)
+        pilot = pilot_summary(signals, sweep, cfg, skipped=json_read(PATHS["derived"] / "probe_skipped.json", []),
+                              pct_unan=pct_unanimous_table(entropy), verbal_long=meta["verbal_long"],
+                              loop_rates=loop_rate_table(cfg))
         popularity = popularity_contrast(signals, graded, cfg)
         matched = difficulty_matched_view(signals, cfg)
         corr = correlation_table(signals, cfg)
@@ -7993,12 +8931,13 @@ def run_pipeline(cfg: Config, judge_cfg: JudgeConfig) -> dict:
         # Figure 4 is the depth-curve figure; it must show the same cells H4
         # was computed over, not the unfiltered sweep.
         sweep_fig, _ = gate3_filter_sweep(sweep, gate3, cfg)
-        stage_figures(signals, sweep_fig, h1, h3, abst, corr, commitments, cfg)
+        stage_figures(signals, sweep_fig, h1, h3, abst, corr, commitments, cfg,
+                      h5=h5, sweep_all=sweep, gate3=gate3)
     if "tables" in cfg.STAGES:
         stage_tables(bank, graded, signals, sweep, entropy, corr, commitments,
-                     h0, h1, h2, h3, h4, abst, omni, cfg)
+                     h0, h1, h2, h3, h4, abst, omni, cfg, h4_post=h4_post, h5=h5, pilot=pilot)
     report = stage_report(bank, commitments, h0, h1, h2, h3, h4, gate3, judge, sanity, hlr, cfg,
-                          popularity=popularity, matched=matched) \
+                          popularity=popularity, matched=matched, h5=h5, h4_post=h4_post, gate5=gate5) \
         if "report" in cfg.STAGES else {}
 
     free_cuda()
@@ -8007,7 +8946,7 @@ def run_pipeline(cfg: Config, judge_cfg: JudgeConfig) -> dict:
     LOG.log("pipeline_done", minutes=round((time.time() - t_start) / 60, 1))
     return {"bank": bank, "commitments": commitments, "graded": graded, "entropy": entropy,
             "sweep": sweep, "signals": signals, "h0": h0, "h1": h1, "h2": h2, "h3": h3,
-            "h4": h4, "hlr": hlr, "corr": corr, "omni": omni, "abstention": abst,
+            "h4": h4, "h4_post": h4_post, "h5": h5, "gate5": gate5, "pilot": pilot, "hlr": hlr, "corr": corr, "omni": omni, "abstention": abst,
             "popularity": popularity, "difficulty_matched": matched,
             "gate3": gate3, "judge": judge, "report": report}
 

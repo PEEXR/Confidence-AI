@@ -343,6 +343,37 @@ H0, H2 and H4 keep their v3 statements and pass rules, applied per
   points the wrong way, or the reasoning and retrieval Δs are
   indistinguishable.
 
+**H5 implementation notes** (choices the card does not pin down; code:
+`test_h5`).
+- *Estimator.* Clusters are items `(tier, qid)`, so a pooled draw takes the
+  same item for every model. Pooled and per-model statistics are unweighted
+  means of per-`(model, tier)` statistics. H5a uses all splits; H5b, H5d and
+  H5e use the test split.
+- *p-values and Holm.* p is the two-sided bootstrap p-value (2·min of the
+  two tail masses, +1 smoothed). Holm runs over H5a–H5f within each
+  `(model or pooled, family)`; the verdict reads the pooled reasoning rows.
+  The CI on the reasoning tiers must also exclude 0 in the predicted
+  direction. H5e passes only if both shared targets do (its p is the larger).
+- *H5d/H5e per-item scores.* The sweep stores only AUROCs, so `stage_probe`
+  also writes `derived/probe_test_scores.parquet`: per-item test-split
+  scores at the percentile with the highest calibration AUROC, per
+  `(cell, thinking_mode, tap, label)`. `PROBE_LABELS` now gives both taps
+  both shared targets. Cells enter H5d/H5e if their activations are clean and
+  their `p0` control passes (the validity part of Gate 3, not the AUROC part,
+  which would select on the outcome).
+- *H5f.* Unit is the `(model, tier)` cell, as in H4; Δ = onset(`post_think`,
+  on) − onset(`pre_think`, on), both on `trace_correct`, cells where both
+  taps reach the gate. The pass rule uses the reasoning Δ (earlier = negative).
+  The change in the retrieval–reasoning gap is the reasoning − retrieval
+  contrast of that Δ and is reported, not required.
+- *Verdict order.* Supported is checked first; the falsification clauses
+  (no reasoning CI in the predicted direction, or an indistinguishable
+  reasoning − retrieval contrast on every sub-test) are recorded in the JSON
+  and, when the verdict is "supported", the contrast clause is appended as a caveat.
+- *`loop_rate`.* A thinking-on `sample[0]` trace is a loop when a substring
+  of at least 50 characters occurs at least 3 times within its last 1,000
+  characters (`LOOP_*` knobs).
+
 ## 7. Gates (additions to v3 §16)
 
 - **Gate 3 (amended):** the `p0` negative control is blocking on both taps.
