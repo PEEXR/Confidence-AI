@@ -39,7 +39,7 @@ with tempfile.TemporaryDirectory() as td:
     if line:
         res = json.loads(line[7:])
         check("extra model is in MODEL_SPECS and active_models()", res["in_specs"] and res["active"] == ["tiny-x"], res)
-        check("thinking_modes_for works for the extra model", res["modes"] == ["off", "on"], res)
+        check("thinking_modes_for works for the extra model", res["modes"] == ["off", "on", "off_nocot"], res)
         check("EXTRA_MODEL_SPECS round-trips through cfg_to_json/cfg_from_json", res["rt"], res)
 
 # ---- 2. the SMOKE preset must not make every entropy NaN ----------------------------------------

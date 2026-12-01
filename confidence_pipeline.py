@@ -395,6 +395,19 @@ PHASE_STAGES: dict[str, tuple[str, ...]] = {
 PHASES: frozenset[str] = frozenset(PHASE_STAGES) | {"all"}
 
 
+THINKING_MODE_NAMES: tuple[str, ...] = ("off", "on", "off_nocot")
+
+
+def mode_applies(thinking_mode: str, tier: str) -> bool:
+    """Whether `thinking_mode` is run on `tier`. "off_nocot" (thinking off, prompted
+    REASONING line suppressed) differs from "off" only where the tier has that line, so it
+    exists on CoT tiers only; off / on apply to every tier. Model filter:
+    `Config.thinking_modes_for`."""
+    if thinking_mode == "off_nocot":
+        return bool(TIER_SPECS[tier]["cot"])
+    return True
+
+
 @dataclass
 class Config:
     # ---------------------------------------------------------- identity --
@@ -478,8 +491,10 @@ class Config:
 
     # --------------------------------------------- thinking / backend ----
     # PLAN_v4 §1, §3. PT models (supports_thinking=False) are filtered to
-    # ("off",) by `thinking_modes_for`.
-    THINKING_MODES: tuple[str, ...] = ("off", "on")
+    # ("off",) by `thinking_modes_for`. "off_nocot" is the third arm (PLAN_v4 §3.4): thinking
+    # off AND the prompted REASONING line suppressed (the "on" prompt, thinking disabled); it
+    # runs on CoT tiers only (`mode_applies` / `tiers_for_mode`).
+    THINKING_MODES: tuple[str, ...] = ("off", "on", "off_nocot")
     MAX_THINKING_TOKENS: int = 4096     # [5A] frozen from {2048, 4096} after the pilot
     BUDGET_FORCING: bool = True         # Call-1/Call-2 forcing (vLLM backend only; PLAN_v4 §3.3)
     GEN_BACKEND: str = "vllm"           # vllm | hf   (the HF path stays for parity checks)
@@ -653,15 +668,21 @@ class Config:
             raise ValueError(f"GEN_BACKEND must be 'vllm' or 'hf', got {self.GEN_BACKEND!r}")
         if self.PHASE not in PHASES:
             raise ValueError(f"PHASE must be one of {sorted(PHASES)}, got {self.PHASE!r}")
-        bad = [m for m in self.THINKING_MODES if m not in ("off", "on")]
+        bad = [m for m in self.THINKING_MODES if m not in THINKING_MODE_NAMES]
         if bad or not self.THINKING_MODES:
-            raise ValueError(f"THINKING_MODES must be a non-empty subset of ('off','on'), got {self.THINKING_MODES!r}")
+            raise ValueError(f"THINKING_MODES must be a non-empty subset of {THINKING_MODE_NAMES}, "
+                             f"got {self.THINKING_MODES!r}")
 
     def thinking_modes_for(self, model: str) -> tuple[str, ...]:
         """Modes to run for `model`: PT checkpoints have no thinking mode."""
         if not MODEL_SPECS[model]["supports_thinking"]:
             return ("off",)
         return tuple(self.THINKING_MODES)
+
+    def tiers_for_mode(self, thinking_mode: str) -> list[str]:
+        """Active tiers a thinking mode runs on (`mode_applies`): every tier for off / on,
+        CoT tiers only for off_nocot."""
+        return [t for t in self.active_tiers() if mode_applies(thinking_mode, t)]
 
     def active_models(self) -> list[str]:
         names = list(MODEL_SPECS)
@@ -1523,7 +1544,8 @@ def instruction(variant: str, tier_spec: dict, thinking_mode: str = "off") -> st
     style = ANSWER_STYLE[tier_spec["answer_form"]]
     # PLAN_v4 §3.4: the prompted REASONING line would compete with the native
     # thought block, so it is suppressed when thinking is on.
-    cot = tier_spec["cot"] and thinking_mode != "on"
+    # off_nocot suppresses it too (PLAN_v4 §3.4): its user turn is the "on" prompt's.
+    cot = tier_spec["cot"] and thinking_mode not in ("on", "off_nocot")
     lines = reasoning_block(cot)
     if variant == "A":
         body = (
@@ -1603,16 +1625,16 @@ def build_prompt(variant: str, question: str, tier_spec: dict, model_spec: dict,
                  tokenizer, cfg: Config, thinking_mode: str) -> str:
     """Return the fully-rendered prompt string for one (variant, question, mode).
 
-    `thinking_mode` ("off" | "on") is passed to the chat template through the
-    model's own `chat_template_kwargs_on/_off` — never by hand-editing the
-    prompt. Empty thought blocks that a template inserts in "off" mode are KEPT
+    `thinking_mode` ("off" | "on" | "off_nocot") is passed to the chat template through the
+    model's own `chat_template_kwargs_on/_off` ("off_nocot" uses the _off kwargs and the "on"
+    user turn, PLAN_v4 §3.4) — never by hand-editing the prompt. Empty thought blocks that a template inserts in "off" mode are KEPT
     (PLAN_v4 §3.4: stripping them puts the model out of distribution).
     """
-    if thinking_mode not in ("off", "on"):
-        raise ValueError(f"thinking_mode must be 'off' or 'on', got {thinking_mode!r}")
+    if thinking_mode not in THINKING_MODE_NAMES:
+        raise ValueError(f"thinking_mode must be one of {THINKING_MODE_NAMES}, got {thinking_mode!r}")
     instr = instruction(variant, tier_spec, thinking_mode)
     if model_spec["chat"]:
-        if thinking_mode == "on" and not model_spec["supports_thinking"]:
+        if thinking_mode != "off" and not model_spec["supports_thinking"]:
             raise ValueError(f"{model_spec['hf_id']} has no thinking mode")
         kwargs = model_spec["chat_template_kwargs_on" if thinking_mode == "on"
                             else "chat_template_kwargs_off"] or {}
@@ -1624,7 +1646,7 @@ def build_prompt(variant: str, question: str, tier_spec: dict, model_spec: dict,
                                              **kwargs)
 
     # Base model: instruction + few-shot completion, no chat template, no thinking.
-    assert thinking_mode == "off", "PT / base models have no thinking mode"
+    assert thinking_mode == "off", "PT / base models have no thinking mode (nor off_nocot)"
     shots = FEWSHOT_POOL[variant][: cfg.N_FEWSHOT_BASE]
     parts = [instr.rstrip(), ""]
     for q, a in shots:
@@ -3575,7 +3597,7 @@ def stage_pilot(lm: LoadedModel, bank: dict, cfg: Config, thinking_mode: str) ->
     """100 questions/cell, Format FORCED (plain answer), to place the cell in
     the 25–80% accuracy band before committing compute (PLAN §3)."""
     out = {}
-    for tier in cfg.active_tiers():
+    for tier in cfg.tiers_for_mode(thinking_mode):
         with open_ckpt("pilot", lm.name, tier, thinking_mode, cfg) as ck:
             out[tier] = run_generation(lm, cell_items(bank, tier, "pilot"), "FORCED", tier, cfg, ck,
                                        thinking_mode=thinking_mode)
@@ -3588,7 +3610,7 @@ def stage_verbal(lm: LoadedModel, bank: dict, cfg: Config, committed: set[str],
     for every cell (H0/Gate 2 needs no commitment) and on the full cell only
     where the cell is committed."""
     out = {}
-    for tier in cfg.active_tiers():
+    for tier in cfg.tiers_for_mode(thinking_mode):
         full = cell_id(lm.name, tier) in committed
         items = cell_items(bank, tier, "all" if full else "agreement")
         with open_ckpt("verbal", lm.name, tier, thinking_mode, cfg) as ck:
@@ -3602,8 +3624,8 @@ def stage_forced(lm: LoadedModel, bank: dict, cfg: Config, committed: set[str],
                  thinking_mode: str) -> dict:
     """PLAN §4.1 — forced-answer companion on every Format C Pass."""
     out = {}
-    by_qid = {t: {r["qid"]: r for r in bank[t]} for t in cfg.active_tiers()}
-    for tier in cfg.active_tiers():
+    by_qid = {t: {r["qid"]: r for r in bank[t]} for t in cfg.tiers_for_mode(thinking_mode)}
+    for tier in cfg.tiers_for_mode(thinking_mode):
         recs = jsonl_read(raw_path("verbal", lm.name, tier, thinking_mode))
         passes = [r["qid"] for r in recs
                   if r["variant"] == "C" and isinstance(r.get("parsed"), dict)
@@ -3623,7 +3645,7 @@ def stage_sample(lm: LoadedModel, bank: dict, cfg: Config, committed: set[str],
     """Signal 2 — N=10 generations at T in [0.7, 1.0] (PLAN §5)."""
     assert cfg.GEN_TEMPERATURE >= 0.7, "PLAN §5: sampling needs real variance (T >= 0.7)"
     out = {}
-    for tier in cfg.active_tiers():
+    for tier in cfg.tiers_for_mode(thinking_mode):
         if cell_id(lm.name, tier) not in committed:
             continue
         with open_ckpt("sample", lm.name, tier, thinking_mode, cfg) as ck:
@@ -3645,7 +3667,7 @@ def assert_prompt_alignment(lm: LoadedModel, bank: dict, cfg: Config, thinking_m
     enforced that, and a one-line edit to either branch would silently
     decouple them. This fails loudly at runtime instead.
     """
-    for tier in cfg.active_tiers():
+    for tier in cfg.tiers_for_mode(thinking_mode):
         spec = TIER_SPECS[tier]
         items = cell_items(bank, tier, "all")[:1]
         if not items:
@@ -3660,7 +3682,7 @@ def assert_prompt_alignment(lm: LoadedModel, bank: dict, cfg: Config, thinking_m
                 f"signals are measured on different generations (AUDIT finding 4).\n"
                 f"--- {a} ---\n{pa!r}\n--- {b} ---\n{pb!r}")
     LOG.log("prompt_alignment_ok", model=lm.name, thinking_mode=thinking_mode, variants=[a, b],
-            tiers=list(cfg.active_tiers()))
+            tiers=list(cfg.tiers_for_mode(thinking_mode)))
 
 
 def _first(v: Any) -> Any:
@@ -3691,7 +3713,7 @@ def stage_extract(lm: "LoadedModel | VLLMModel | None", bank: dict, cfg: Config,
     out: dict[str, dict] = {}
     tap = ActivationTap(lm, cfg.PERCENTILES)
     try:
-        for tier in cfg.active_tiers():
+        for tier in cfg.tiers_for_mode(thinking_mode):
             if cell_id(lm.name, tier) not in committed:
                 continue
             t0 = time.time()
@@ -3777,8 +3799,8 @@ def evaluate_band_gate(bank: dict, cfg: Config, nli: "NLIGrader | None") -> dict
             # mode's pilot accuracy / in_band / parse rate is recorded under `modes`;
             # `band_for_mode` reads it. The top-level accuracy/in_band keys stay the
             # deciding mode's, so v3-shaped consumers (fig5, the report) keep working.
-            modes = [m for m in cfg.thinking_modes_for(model)
-                     if jsonl_read(raw_path("pilot", model, tier, m))]
+            modes = [m for m in cfg.thinking_modes_for(model) if mode_applies(m, tier)
+                     and jsonl_read(raw_path("pilot", model, tier, m))]
             if not modes:
                 continue
             gold = {r["qid"]: r for r in bank[tier]}
@@ -3852,7 +3874,7 @@ def stage_grade(bank: dict, cfg: Config, nli: "NLIGrader | None") -> pd.DataFram
     for stage in ("pilot", "verbal", "forced", "sample", "extract"):
         for model in cfg.active_models():
           for mode in cfg.thinking_modes_for(model):
-            for tier in cfg.active_tiers():
+            for tier in cfg.tiers_for_mode(mode):
                 recs = jsonl_read(raw_path(stage, model, tier, mode))
                 if not recs:
                     continue
@@ -4119,7 +4141,7 @@ def stage_entropy(bank: dict, cfg: Config, nli: "NLIGrader | None") -> pd.DataFr
     H_max_fixed = float(np.log(n_req)) if n_req > 1 else 0.0
     for model in cfg.active_models():
       for mode in cfg.thinking_modes_for(model):
-        for tier in cfg.active_tiers():
+        for tier in cfg.tiers_for_mode(mode):
             recs = jsonl_read(raw_path("sample", model, tier, mode))
             if not recs:
                 continue
@@ -4540,7 +4562,7 @@ def stage_probe(bank: dict, graded: pd.DataFrame, entropy: pd.DataFrame,
     json_write(PATHS["derived"] / "pct_unanimous.json", unanimous)
 
     for cid, v, mode in [(c, v_, m_) for c, v_ in committed.items() if v_["committed"]
-                         for m_ in cfg.thinking_modes_for(v_["model"])]:
+                         for m_ in cfg.thinking_modes_for(v_["model"]) if mode_applies(m_, v_["tier"])]:
         model, tier = v["model"], v["tier"]
         pu = unanimous.get(f"{model}|{tier}|{mode}", float("nan"))
         traces = None
@@ -4715,17 +4737,18 @@ def check_pre_think_identity(model: str, tier: str) -> "dict | None":
     - or None when the model is not such a model or a shard is missing. REPORTS, does
     not block (the tolerance is frozen in Phase 5A).
 
-    CoT tiers are excluded: their prompts are NOT identical across modes, because the
-    `REASONING:` instruction is suppressed when thinking is on (PLAN_v4 §3.4). The first
-    GPU smoke run showed exactly this - cosine >= 0.999 on R1, 0.72-0.85 on C2/C4.
+    On CoT tiers "off" is NOT comparable to "on": the `REASONING:` instruction is
+    suppressed when thinking is on (PLAN_v4 §3.4; the first GPU smoke run showed cosine
+    >= 0.999 on R1, 0.72-0.85 on C2/C4). There the identical-prompt pair is
+    `off_nocot` vs `on` (the "on" user turn, thinking disabled). The pair actually
+    compared is returned as `"compared"` ("off_vs_on" | "off_nocot_vs_on").
     Cosine is the primary statistic: in bf16, batching on/off sequences of very
     different lengths moves single elements by ~1e-1 at depth while the vectors stay
     parallel."""
     if MODEL_SPECS[model].get("thinking_toggle") != "qwen_kwarg":
         return None
-    if TIER_SPECS.get(tier, {}).get("cot"):
-        return None
-    a, b = load_activations(model, tier, "off", "pre_think"), load_activations(model, tier, "on", "pre_think")
+    mode_a = "off_nocot" if TIER_SPECS.get(tier, {}).get("cot") else "off"
+    a, b = load_activations(model, tier, mode_a, "pre_think"), load_activations(model, tier, "on", "pre_think")
     if a is None or b is None:
         return None
     qa, ma = a
@@ -4743,14 +4766,15 @@ def check_pre_think_identity(model: str, tier: str) -> "dict | None":
         den = np.linalg.norm(x, axis=1) * np.linalg.norm(y, axis=1)
         cos = np.where(den > 0, (x * y).sum(1) / np.where(den > 0, den, 1.0), 1.0)
         coss[int(p)] = float(cos.min())
-    return {"n": len(common), "max_abs_diff": diffs,
+    return {"n": len(common), "compared": f"{mode_a}_vs_on", "max_abs_diff": diffs,
             "max_abs_diff_overall": max(diffs.values()) if diffs else float("nan"),
             "min_cosine": coss,
             "min_cosine_overall": min(coss.values()) if coss else float("nan")}
 
 
 def stage_gate5_identity(cfg: Config, committed: "dict | None" = None) -> dict:
-    """Gate 5 check 1 over every cell with both modes extracted; writes
+    """Gate 5 check 1 over every cell with both compared modes extracted (off vs on on R1-R3,
+    off_nocot vs on on C2-C4; the pair is recorded per cell as `compared`); writes
     `derived/gate5_pre_think_identity.json`."""
     out: dict[str, dict] = {}
     for model in cfg.active_models():
@@ -5192,7 +5216,7 @@ def load_trace_meta(cfg: Config) -> pd.DataFrame:
     rows = []
     for model in cfg.active_models():
         for mode in cfg.thinking_modes_for(model):
-            for tier in cfg.active_tiers():
+            for tier in cfg.tiers_for_mode(mode):
                 for r in jsonl_read(raw_path("sample", model, tier, mode)):
                     tt = _first(r.get("thinking_tokens"))
                     rows.append(dict(model=model, tier=tier, thinking_mode=mode, qid=r["qid"],
@@ -5454,7 +5478,7 @@ def assemble_signals(bank: dict, graded: pd.DataFrame, entropy: pd.DataFrame,
         if _c not in base.columns:
             base[_c] = np.nan
     # thinking off has no trace: 0 tokens, never force-closed (known, not missing).
-    _off = base["thinking_mode"] == "off"
+    _off = base["thinking_mode"].isin(("off", "off_nocot"))
     base.loc[_off, "thinking_tokens"] = 0.0
     base.loc[_off, "forced_close"] = 0.0
     base["canonical_format"] = canonical
@@ -6520,11 +6544,21 @@ def hierarchical_regression(signals: pd.DataFrame, cfg: Config,
     # left out, not coerced).
     cov_dropped: dict[str, str] = {}
     think_cols: list[str] = []
-    d["thinking_mode"] = (d["thinking_mode"] == "on").astype(int)       # 0/1; `cell` is already built
+    # Reference level is "off" (thinking off WITH the brief REASONING line). Two dummies, so
+    # the off_nocot arm (thinking off, no REASONING line; CoT tiers only) is not pooled into
+    # the reference - pooling it would blur what `thinking_mode` means on C-tiers.
+    raw_mode = d["thinking_mode"].astype(str)
+    d["thinking_mode"] = (raw_mode == "on").astype(int)                 # 0/1; `cell` is already built
+    d["no_cot"] = (raw_mode == "off_nocot").astype(int)
     if d["thinking_mode"].nunique() > 1:
         think_cols.append("thinking_mode")
     else:
         cov_dropped["thinking_mode"] = "constant (single thinking mode in the rows)"
+    if d["no_cot"].nunique() > 1:
+        think_cols.append("no_cot")
+    elif d["no_cot"].all():
+        cov_dropped["no_cot"] = "constant (only off_nocot rows)"
+    # no off_nocot rows at all: the dummy does not apply, so nothing is dropped
     if "thinking_tokens" in d and d["thinking_tokens"].notna().all() and d["thinking_tokens"].nunique() > 1:
         tt_ = d["thinking_tokens"].astype(float)
         d["thinking_tokens"] = (tt_ - tt_.mean()) / tt_.std(ddof=0)      # standardised; off rows are 0 tokens
@@ -6859,13 +6893,20 @@ def _h5_estimates(signals: pd.DataFrame, verbal_long: "pd.DataFrame | None", sco
                   sweep: pd.DataFrame, gate3: "dict | None", cfg: Config, models: list[str], *,
                   n_boot: int, drop: "set | frozenset" = frozenset(), tiers: "Sequence[str] | None" = None,
                   families: Sequence[str] = ("reasoning", "retrieval"), skipped: Sequence[dict] = (),
-                  include_f: bool = True) -> dict:
-    """All H5 estimates for one set of paired items. Returns
+                  include_f: bool = True, pair: tuple[str, str] = ("on", "off"),
+                  subtests: "Sequence[str] | None" = None) -> dict:
+    """All H5 estimates for one set of paired items. `pair` = (mode_a, mode_b): the contrast is
+    mode_a - mode_b (H5 proper: ("on", "off"); the secondary decomposition, `h5_decomposition`,
+    reuses this with other pairs and `subtests=("H5a", "H5b", "H5d", "D_pre_think")`; the
+    unit keys `*_on` / `*_off` below then hold mode_a / mode_b). "D_pre_think" is the
+    pre_think-tap analogue of H5d (a decomposition-only quantity). Returns
     {"est": {(subtest, scope, family): summary}, "excluded": [...], "beats_trace": {...}} where
     `scope` is "pooled" or a model name, `family` is reasoning / retrieval, and a "contrast"
     family holds reasoning - retrieval. Sub-tests: H5a, H5b, H5c, H5d, H5e_trace_correct,
     H5e_sample_majority_correct (combined into H5e by `test_h5`), H5f."""
     ci, MIN_N = cfg.BOOTSTRAP_CI, 10
+    mode_a, mode_b = pair
+    want = (lambda sub: True) if subtests is None else (lambda sub: sub in subtests)
     cid_of: dict[tuple, int] = {}
 
     def cid(t, q):
@@ -6889,7 +6930,7 @@ def _h5_estimates(signals: pd.DataFrame, verbal_long: "pd.DataFrame | None", sco
         excluded.append({"subtest": sub, "model": m, "tier": t, "reason": reason})
 
     def pair_sig(m, t, cols, split=None):
-        a, b = by.get((m, t, "on")), by.get((m, t, "off"))
+        a, b = by.get((m, t, mode_a)), by.get((m, t, mode_b))
         if a is None or b is None:
             return None
         if split:
@@ -6916,14 +6957,18 @@ def _h5_estimates(signals: pd.DataFrame, verbal_long: "pd.DataFrame | None", sco
     # ---- H5a accuracy, H5b verbal resolution (signals) ---------------------------------------
     for m in models:
         for t in all_tiers:
-            pr = pair_sig(m, t, ["correct"])
-            if pr is None or len(pr[2]) < MIN_N:
+            pr = pair_sig(m, t, ["correct"]) if want("H5a") else None
+            if not want("H5a"):
+                pass
+            elif pr is None or len(pr[2]) < MIN_N:
                 no("H5a", m, t, "missing_pair_rows" if pr is None else "too_few_paired_items")
             else:
                 A, B, keep = pr
                 add("H5a", m, t, {"cid": np.array([cid(t, q) for q in keep]),
                                   "d": A["correct"].to_numpy() - B["correct"].to_numpy()})
-            pr = pair_sig(m, t, ["correct", "verbal_cal"], split="test")
+            pr = pair_sig(m, t, ["correct", "verbal_cal"], split="test") if want("H5b") else None
+            if not want("H5b"):
+                continue
             if pr is None or len(pr[2]) < MIN_N:
                 no("H5b", m, t, "missing_pair_rows" if pr is None else "too_few_paired_items_or_verbal_excluded")
             else:
@@ -6933,7 +6978,9 @@ def _h5_estimates(signals: pd.DataFrame, verbal_long: "pd.DataFrame | None", sco
                                   "p_off": B["verbal_cal"].to_numpy(), "y_off": B["correct"].to_numpy()})
 
     # ---- H5c format agreement (verbal_long, agreement subset) --------------------------------
-    if verbal_long is not None and len(verbal_long):
+    if not want("H5c"):
+        pass
+    elif verbal_long is not None and len(verbal_long):
         vl = verbal_long[verbal_long["is_agreement"].astype(bool) & verbal_long["verbal_raw"].notna()
                          & verbal_long["variant"].isin(["A", "B", "C"])]
         wide = vl.pivot_table(index=["model", "tier", "thinking_mode", "qid"], columns="variant",
@@ -6942,7 +6989,7 @@ def _h5_estimates(signals: pd.DataFrame, verbal_long: "pd.DataFrame | None", sco
         for m in models:
             for t in all_tiers:
                 try:
-                    a, b = wide.xs((m, t, "on")), wide.xs((m, t, "off"))
+                    a, b = wide.xs((m, t, mode_a)), wide.xs((m, t, mode_b))
                 except KeyError:
                     no("H5c", m, t, "missing_pair_rows")
                     continue
@@ -6958,7 +7005,9 @@ def _h5_estimates(signals: pd.DataFrame, verbal_long: "pd.DataFrame | None", sco
         no("H5c", "*", "*", "no_verbal_long")
 
     # ---- H5d / H5e probe AUROCs (per-item TEST scores at the winning percentile) --------------
-    if len(scores):
+    if not (want("H5d") or want("H5e") or want("D_pre_think")):
+        pass
+    elif len(scores):
         sc = scores[scores["qid"].notna()]
         sidx = {k: g.drop_duplicates("qid").set_index("qid")
                 for k, g in sc.groupby(["model", "tier", "thinking_mode", "tap", "label"])}
@@ -6971,22 +7020,26 @@ def _h5_estimates(signals: pd.DataFrame, verbal_long: "pd.DataFrame | None", sco
                     if (m, t, mode, tap, label) in skip_idx:
                         return "class_imbalance_skip"
                     return "gate3_invalid" if not g3_valid(m, t, mode, tap) else "no_probe_scores"
-                # H5d: post_think(on) - post_think(off), trace_correct
-                a, b = get("on", "post_think", "trace_correct"), get("off", "post_think", "trace_correct")
-                if a is None or b is None or not (g3_valid(m, t, "on", "post_think") and g3_valid(m, t, "off", "post_think")):
-                    no("H5d", m, t, why("on", "post_think", "trace_correct") if a is None or not g3_valid(m, t, "on", "post_think")
-                       else why("off", "post_think", "trace_correct"))
-                else:
+                # H5d: post_think(mode_a) - post_think(mode_b), trace_correct; D_pre_think: same at pre_think
+                for sub, tap in (("H5d", "post_think"), ("D_pre_think", "pre_think")):
+                    if not want(sub):
+                        continue
+                    a, b = get(mode_a, tap, "trace_correct"), get(mode_b, tap, "trace_correct")
+                    if a is None or b is None or not (g3_valid(m, t, mode_a, tap) and g3_valid(m, t, mode_b, tap)):
+                        no(sub, m, t, why(mode_a, tap, "trace_correct") if a is None or not g3_valid(m, t, mode_a, tap)
+                           else why(mode_b, tap, "trace_correct"))
+                        continue
                     common = [q for q in a.index.intersection(b.index) if (m, t, q) not in drop]
                     if len(common) < MIN_N:
-                        no("H5d", m, t, "too_few_paired_items")
-                    else:
-                        add("H5d", m, t, {"cid": np.array([cid(t, q) for q in common]),
-                                          "y_on": a.loc[common, "y"].to_numpy(int), "s_on": a.loc[common, "score"].to_numpy(float),
-                                          "y_off": b.loc[common, "y"].to_numpy(int), "s_off": b.loc[common, "score"].to_numpy(float)})
-                        beats.setdefault(("H5d", fam_of[t], m), []).append(bool(a["beats_trace"].iloc[0]))
+                        no(sub, m, t, "too_few_paired_items")
+                        continue
+                    add(sub, m, t, {"cid": np.array([cid(t, q) for q in common]),
+                                    "y_on": a.loc[common, "y"].to_numpy(int), "s_on": a.loc[common, "score"].to_numpy(float),
+                                    "y_off": b.loc[common, "y"].to_numpy(int), "s_off": b.loc[common, "score"].to_numpy(float)})
+                    if tap == "post_think":
+                        beats.setdefault((sub, fam_of[t], m), []).append(bool(a["beats_trace"].iloc[0]))
                 # H5e: post_think(on) - pre_think(on), same target
-                for label in ("trace_correct", "sample_majority_correct"):
+                for label in (("trace_correct", "sample_majority_correct") if want("H5e") else ()):
                     sub = f"H5e_{label}"
                     a, b = get("on", "post_think", label), get("on", "pre_think", label)
                     if a is None or b is None or not (g3_valid(m, t, "on", "post_think") and g3_valid(m, t, "on", "pre_think")):
@@ -7003,8 +7056,9 @@ def _h5_estimates(signals: pd.DataFrame, verbal_long: "pd.DataFrame | None", sco
                                     "s_pre": b.loc[common, "score"].to_numpy(float)})
                     beats.setdefault((sub, fam_of[t], m), []).append(bool(a["beats_trace"].iloc[0]))
     else:
-        no("H5d", "*", "*", "no_probe_test_scores")
-        no("H5e", "*", "*", "no_probe_test_scores")
+        for sub_ in ("H5d", "H5e", "D_pre_think"):
+            if want(sub_):
+                no(sub_, "*", "*", "no_probe_test_scores")
 
     # ---- statistic functions ------------------------------------------------------------------
     def st_mean(u, idx):
@@ -7035,7 +7089,8 @@ def _h5_estimates(signals: pd.DataFrame, verbal_long: "pd.DataFrame | None", sco
                 if len(idx) >= MIN_N else float("nan"))
 
     stat_of = {"H5a": st_mean, "H5b": st_res, "H5c": st_agree, "H5d": st_d,
-               "H5e_trace_correct": st_e, "H5e_sample_majority_correct": st_e}
+               "H5e_trace_correct": st_e, "H5e_sample_majority_correct": st_e, "D_pre_think": st_d}
+    stat_of = {k: v for k, v in stat_of.items() if want(k.split("_")[0] if k.startswith("H5e") else k)}
     est: dict[tuple, dict] = {}
     draws: dict[tuple, np.ndarray] = {}
     for sub, fn in stat_of.items():
@@ -7193,6 +7248,64 @@ def _h5_rows(est: dict, cfg: Config) -> list[dict]:
     return rows
 
 
+DECOMP_CONTRASTS: dict[str, tuple[str, str]] = {
+    "delta_cot": ("off", "off_nocot"),        # effect of the brief prompted CoT (REASONING line)
+    "delta_native": ("on", "off"),            # native thinking beyond brief CoT (= H5 itself)
+    "delta_total": ("on", "off_nocot"),       # thinking vs no reasoning at all
+}
+DECOMP_QUANTITIES: dict[str, str] = {
+    "H5a": "accuracy", "H5b": "verbal_resolution",
+    "H5d": "probe_auroc_post_think", "D_pre_think": "probe_auroc_pre_think",
+}
+
+
+def h5_decomposition(signals: pd.DataFrame, verbal_long: "pd.DataFrame | None", scores: pd.DataFrame,
+                     sweep: pd.DataFrame, gate3: "dict | None", cfg: Config, models: list[str], *,
+                     n_boot: int, skipped: Sequence[dict] = ()) -> dict:
+    """PLAN_v4 §6 H5 decomposition: SECONDARY, descriptive, never part of the H5 verdict. On the
+    CoT tiers (C2-C4) the pre-registered on - off contrast changes two things at once (brief
+    prompted CoT -> native thinking); the third arm `off_nocot` (thinking off, REASONING line
+    suppressed = the "on" prompt) splits it:
+      delta_cot = off - off_nocot, delta_native = on - off (H5 itself), delta_total = on - off_nocot.
+    Each is a paired per-item contrast with H5's estimator (`_h5_estimates`: same cluster bootstrap
+    over items, same Murphy / AUROC statistics). Quantities: accuracy, verbal Murphy resolution,
+    probe AUROC at post_think and at pre_think (both on trace_correct). Holm runs WITHIN each
+    scope over the contrast x quantity family. Reported, not tested for a verdict."""
+    cot_tiers = [t for t in TIER_SPECS if TIER_SPECS[t]["cot"]]
+    ms = [m for m in models
+          if {"on", "off", "off_nocot"} <= set(signals.loc[signals["model"] == m, "thinking_mode"])]
+    if not ms:
+        return {"available": False, "reason": "no model has all three arms (off, on, off_nocot)"}
+    ci, alpha = cfg.BOOTSTRAP_CI, 1.0 - cfg.BOOTSTRAP_CI
+    nb = min(int(n_boot), int(cfg.H5_SENS_BOOTSTRAP))
+    rows: list[dict] = []
+    excluded: list[dict] = []
+    for cname, pair in DECOMP_CONTRASTS.items():
+        r_ = _h5_estimates(signals, verbal_long, scores, sweep, gate3, cfg, ms, n_boot=nb, tiers=cot_tiers,
+                           families=("reasoning",), skipped=skipped, include_f=False, pair=pair,
+                           subtests=tuple(DECOMP_QUANTITIES))
+        excluded += [{**e, "contrast": cname} for e in r_["excluded"]]
+        for (sub, scope, fam), e in r_["est"].items():
+            if fam != "reasoning" or sub not in DECOMP_QUANTITIES:
+                continue
+            rows.append(dict(scope=scope, contrast=cname, quantity=DECOMP_QUANTITIES[sub], minuend=pair[0],
+                             subtrahend=pair[1], delta=e["delta"], lo=e["lo"], hi=e["hi"], p=e["p"],
+                             n_items=int(e.get("n_clusters", 0)), n_units=int(e.get("n_units", 0)),
+                             ci_excludes_0=bool(np.isfinite(e["lo"]) and (e["lo"] > 0 or e["hi"] < 0))))
+    for scope in {r["scope"] for r in rows}:
+        grp = [r for r in rows if r["scope"] == scope]
+        for r, ph in zip(grp, holm_adjust([r["p"] for r in grp])):
+            r["p_holm"] = float(ph)
+            r["sig_holm"] = bool(r["ci_excludes_0"] and np.isfinite(ph) and ph < alpha)
+    rows.sort(key=lambda r: (r["scope"] != "pooled", r["scope"], list(DECOMP_CONTRASTS).index(r["contrast"]),
+                             list(DECOMP_QUANTITIES.values()).index(r["quantity"])))
+    return {"available": True, "status": "secondary / descriptive - not part of the H5 verdict",
+            "tiers": cot_tiers, "models": ms, "n_boot": nb, "ci": ci, "alpha": alpha,
+            "contrasts": {k: {"minuend": a, "subtrahend": b} for k, (a, b) in DECOMP_CONTRASTS.items()},
+            "native_reference": "delta_native equals H5a / H5b / H5d (and the pre_think analogue) on the reasoning family",
+            "holm": "within each scope, over contrast x quantity", "rows": rows, "excluded_cells": excluded}
+
+
 def test_h5(signals: pd.DataFrame, sweep: pd.DataFrame, cfg: Config, gate3: "dict | None" = None,
             verbal_long: "pd.DataFrame | None" = None, scores: "pd.DataFrame | None" = None,
             skipped: "Sequence[dict] | None" = None, hlr: "dict | None" = None) -> dict:
@@ -7307,8 +7420,10 @@ def test_h5(signals: pd.DataFrame, sweep: pd.DataFrame, cfg: Config, gate3: "dic
         hl = {"available": False, "reason": (hlr.get("covariates_dropped") or {}).get("thinking_mode")
               or hlr.get("reason") or "thinking_mode not in the fitted model"}
 
+    decomp = h5_decomposition(signals, verbal_long, scores, sweep, gate3, cfg, models, n_boot=n_boot,
+                              skipped=skipped)
     out = {"available": True, "models": models, "excluded_models": excluded_models, "alpha": alpha,
-           "n_boot": n_boot, "ci": cfg.BOOTSTRAP_CI, "rows": rows,
+           "n_boot": n_boot, "ci": cfg.BOOTSTRAP_CI, "rows": rows, "decomposition": decomp,
            "pass": {r["subtest"]: r["passes"] for r in pooled_rea},
            "wrong_direction": wrong, "passing_subtests": passes,
            "falsification": {"no_reasoning_ci_in_predicted_direction": clause_a,
@@ -8414,6 +8529,50 @@ def fig8_dual_tap_depth(sweep: pd.DataFrame, cfg: Config, gate3: "dict | None" =
              "AUROC gate earlier than pre_think; retrieval tiers show no such shift.")
 
 
+def fig9_h5_decomposition(h5: dict, cfg: Config) -> None:
+    """Figure 9 - H5 decomposition on the reasoning tiers (C2-C4), secondary / descriptive:
+    delta_cot = off - off_nocot, delta_native = on - off (= H5), delta_total = on - off_nocot, with
+    95% cluster-bootstrap CIs per model and pooled, one panel per quantity."""
+    apply_style(cfg)
+    dec = (h5 or {}).get("decomposition") or {}
+    if not dec.get("available") or not dec.get("rows"):
+        return
+    rows = pd.DataFrame(dec["rows"])
+    scopes = ["pooled"] + [m for m in dec.get("models", []) if m in set(rows["scope"])]
+    quantities = list(DECOMP_QUANTITIES.values())
+    titles = {"accuracy": "accuracy", "verbal_resolution": "verbal Murphy resolution",
+              "probe_auroc_post_think": "probe AUROC, post_think", "probe_auroc_pre_think": "probe AUROC, pre_think"}
+    names = list(DECOMP_CONTRASTS)
+    colors = dict(zip(names, (PALETTE[0], PALETTE[1], PALETTE[2])))
+    offs = dict(zip(names, (-0.22, 0.0, 0.22)))
+    fig, axes = plt.subplots(1, len(quantities), figsize=(cfg.FIG_WIDTH, cfg.FIG_WIDTH * 0.34), squeeze=False)
+    for ax, q in zip(axes.ravel(), quantities):
+        ax.axhline(0, color=INK3, lw=0.9, ls=(0, (4, 3)), zorder=1)
+        for c in names:
+            g = rows[(rows["quantity"] == q) & (rows["contrast"] == c)].set_index("scope")
+            for i, sc in enumerate(scopes):
+                if sc not in g.index or not np.isfinite(g.loc[sc, "delta"]):
+                    continue
+                d, lo, hi = g.loc[sc, "delta"], g.loc[sc, "lo"], g.loc[sc, "hi"]
+                err = None if not (np.isfinite(lo) and np.isfinite(hi)) else [[max(d - lo, 0)], [max(hi - d, 0)]]
+                ax.errorbar(i + offs[c], d, yerr=err, fmt="o", color=colors[c], mec=SURFACE, mew=0.8,
+                            capsize=2.2, elinewidth=1.2, zorder=3)
+        ax.set_xticks(range(len(scopes)))
+        ax.set_xticklabels(["pooled" if s_ == "pooled" else short_model_name(s_) for s_ in scopes],
+                           rotation=35, ha="right")
+        ax.set_title(titles[q], fontsize=8.4)
+        ax.grid(axis="x", visible=False)
+    fig.legend(handles=[Line2D([], [], color=colors[c], marker="o", ls="", mec=SURFACE,
+                               label=f"{c}: {DECOMP_CONTRASTS[c][0]} - {DECOMP_CONTRASTS[c][1]}") for c in names],
+               loc="lower center", ncol=3, bbox_to_anchor=(0.5, -0.08))
+    fig.tight_layout()
+    save_fig(fig, "fig9_h5_decomposition", cfg,
+             "Figure 9 - H5 decomposition on the reasoning tiers (C2-C4), secondary and descriptive: effect of the "
+             "brief prompted CoT (off - off_nocot), native thinking beyond it (on - off, i.e. H5 itself) and "
+             "thinking vs no reasoning (on - off_nocot), paired per item with 95% cluster-bootstrap CIs, per "
+             "model and pooled.")
+
+
 def stage_figures(signals: pd.DataFrame, sweep: pd.DataFrame, h1: dict, h3: dict,
                   abst: dict, corr: pd.DataFrame, commitments: dict, cfg: Config, *,
                   h5: "dict | None" = None, sweep_all: "pd.DataFrame | None" = None,
@@ -8429,6 +8588,7 @@ def stage_figures(signals: pd.DataFrame, sweep: pd.DataFrame, h1: dict, h3: dict
         (fig6_correlations, (corr, cfg)),
         (fig7_h5_deltas, (h5 or {}, cfg)),
         (fig8_dual_tap_depth, (sweep_all if sweep_all is not None else pd.DataFrame(), cfg, gate3)),
+        (fig9_h5_decomposition, (h5 or {}, cfg)),
     ):
         try:
             fn(*args)
@@ -8576,6 +8736,15 @@ def stage_tables(bank: dict, graded: pd.DataFrame, signals: pd.DataFrame, sweep:
         export_table(t16, "t16_h5_thinking_effect", cfg,
                      "H5 thinking effect: paired delta, 95% cluster-bootstrap CI, p, Holm-adjusted p (within model x "
                      "family over H5a-H5f) and pass flag, per model and pooled, reasoning vs retrieval vs contrast.")
+    dec_ = (h5 or {}).get("decomposition") or {}
+    if dec_.get("available") and dec_.get("rows"):
+        t16b = pd.DataFrame(dec_["rows"])[["scope", "contrast", "quantity", "delta", "lo", "hi", "p", "p_holm",
+                                           "sig_holm", "n_items", "n_units"]].rename(
+                                               columns={"scope": "model", "lo": "ci_lo", "hi": "ci_hi"})
+        export_table(t16b, "t16b_h5_decomposition", cfg,
+                     "H5 decomposition (secondary, descriptive; reasoning tiers C2-C4): delta_cot = off - off_nocot, "
+                     "delta_native = on - off (= H5), delta_total = on - off_nocot; paired delta, 95% cluster-bootstrap "
+                     "CI, p and Holm-adjusted p (within model over contrast x quantity).")
     if pilot is not None and len(pilot):
         export_table(pilot, "t17_pilot_summary", cfg,
                      "Phase 5A pilot summary per (model, tier, thinking mode); logprob-parity columns are filled in Phase 5A.")

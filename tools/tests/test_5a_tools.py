@@ -68,7 +68,20 @@ want = 6800 * 400 / 8000 / 3600 + 6800 * min(400, 32) / 8000 / 3600           # 
 check("off-mode retrieval cap = max_new", abs(h_off["hours_tokens"] - want) < 1e-9, str(h_off))
 check("unmeasured (model, mode, budget) -> None", B.project_hours(cells, P, "m", "on", 2048) is None)
 both = B.project_all(cells + cells_off, P, ["m"])
-check("project_all totals on + off", len(both) == 1 and abs(both[0]["hours_total"] - (h["hours_tokens"] + h_off["hours_tokens"])) < 1e-9)
+# third arm (PLAN_v4 3.4): off_nocot is charged on CoT tiers only; unmeasured -> proxied by the thinking-off cells
+h_nc = B.project_hours(cells_off, P, "m", "off_nocot", None)
+want_nc = 6800 * 400 / 8000 / 3600                      # C3 only; R1 (non-CoT) is skipped
+check("off_nocot projection: CoT tiers only, proxied by off when unmeasured",
+      abs(h_nc["hours_tokens"] - want_nc) < 1e-9 and list(h_nc["per_tier"]) == ["C3"] and h_nc["proxy_for"] == "off", str(h_nc))
+check("project_all totals on + off + off_nocot", len(both) == 1 and both[0]["off_nocot_proxy"] is True
+      and abs(both[0]["hours_off_nocot"] - h_nc["hours_tokens"]) < 1e-9
+      and abs(both[0]["hours_total"] - (h["hours_tokens"] + h_off["hours_tokens"] + h_nc["hours_tokens"])) < 1e-9)
+cells_nc = cells_off + [cell("off_nocot", None, "C3", "reasoning", 200, 10.0, 200 * 300)]      # measured: 300 tok/compl at 6000 tok/s... 
+h_nc2 = B.project_hours(cells_nc, P, "m", "off_nocot", None)
+check("measured off_nocot cells are used (no proxy)", h_nc2["proxy_for"] is None and abs(h_nc2["hours_tokens"] - 6800 * 300 / 6000 / 3600) < 1e-9, str(h_nc2))
+check("explicit tier cot flag wins over family", list(B.project_hours(cells_nc, dict(P, tiers={
+      "R1": {"family": "retrieval", "max_new": 32, "cot": False}, "C3": {"family": "reasoning", "max_new": 448, "cot": True},
+      "X": {"family": "reasoning", "max_new": 9, "cot": False}}), "m", "off_nocot", None)["per_tier"]) == ["C3"])
 cells2 = cells + [cell("on", 4096, "R1", "retrieval", 200, 20.0, 200 * 1000)]
 h2 = B.project_hours(cells2, P, "m", "on", 4096)
 check("both families measured -> nothing assumed", h2["assumed_families"] == [])

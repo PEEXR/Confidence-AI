@@ -343,6 +343,16 @@ for c in ("thinking_mode", "thinking_tokens", "forced_close", "aime_year_z", "is
 check("HLR no covariate dropped when all vary", hlr.get("covariates_dropped") == {}, f"-> {hlr.get('covariates_dropped')}")
 check("HLR cell is (model, tier, mode)", hlr["n_cells"] == sum(len(m_) for m_ in MODELS.values()) * len(TIERS))
 check("HLR in_band covariate (per mode) used", "in_band" in fx)
+# off_nocot rows get their own dummy (reference = "off"), never pooled into thinking_mode=0
+_nc = sig[(sig.thinking_mode == "off") & (sig.tier.str.startswith("C"))].copy()
+if len(_nc):
+    _nc["thinking_mode"] = "off_nocot"
+    hnc = NS["hierarchical_regression"](pd.concat([sig, _nc], ignore_index=True), cfg, bank=None)
+    check("HLR adds a no_cot dummy when off_nocot rows exist",
+          "no_cot" in hnc.get("fixed_effects", []) and "thinking_mode" in hnc.get("fixed_effects", []),
+          f"-> {hnc.get('fixed_effects')} {hnc.get('covariates_dropped')}")
+check("HLR: no off_nocot rows -> no_cot neither used nor reported dropped",
+      "no_cot" not in fx and "no_cot" not in (hlr.get("covariates_dropped") or {}))
 # thinking-off-only data: the thinking covariates are constant and must be dropped + recorded
 sig_off = sig[sig.thinking_mode == "off"].copy()
 hoff = NS["hierarchical_regression"](sig_off, cfg, bank=None)

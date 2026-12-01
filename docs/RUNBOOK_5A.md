@@ -9,8 +9,8 @@ Two notebooks, two SEPARATE GPU sessions. One GPU does not hold two 27-31B bf16 
 
 | Notebook | Models | Modes |
 |---|---|---|
-| A (Qwen) | `qwen3.5-0.8b`, `qwen3.5-27b`, `qwen3.8-27b` (5A subset) | off + on |
-| B (Gemma 4) | `gemma4-12b-it`, `gemma4-31b-it`; `gemma4-12b-pt`, `gemma4-31b-pt` | it: off + on; pt: off only |
+| A (Qwen) | `qwen3.5-0.8b`, `qwen3.5-27b`, `qwen3.8-27b` (5A subset) | off + on (+ off_nocot on C-tiers) |
+| B (Gemma 4) | `gemma4-12b-it`, `gemma4-31b-it`; `gemma4-12b-pt`, `gemma4-31b-pt` | it: off + on (+ off_nocot on C-tiers); pt: off only |
 
 Disk: about 60 GB per 27-31B checkpoint in the HF cache (A about 130 GB with both 27B; B about 105 GB with 31B-it plus the 12B and PT checkpoints). Put `HF_HOME` on the big volume, not on the output volume. The pipeline keeps its cache in `./hf_cache` on Molab. Free about 50 GB for activations and raw output on each session.
 VRAM: expect 85-90 GB device-wide in vLLM (it takes 90% of the card by design). The HF extract/parity step needs about 60 GB for a 27-31B model.

@@ -228,16 +228,16 @@ assert [MODEL_SPECS[k]["rung"] for k in ("qwen3.5-9b", "qwen3.8-27b", "gemma4-31
 assert all(MODEL_SPECS[k]["thinking_toggle"] == "qwen_kwarg" for k in EXPECT if k.startswith("qwen"))
 assert MODEL_SPECS["gemma4-12b-it"]["thinking_toggle"] == "gemma_kwarg"
 
-assert cfg.THINKING_MODES == ("off", "on") and cfg.MAX_THINKING_TOKENS == 4096
+assert cfg.THINKING_MODES == ("off", "on", "off_nocot") and cfg.MAX_THINKING_TOKENS == 4096
 assert cfg.BUDGET_FORCING is True and cfg.GEN_BACKEND == "vllm"
 assert (cfg.GEN_TEMPERATURE, cfg.GEN_TOP_P) == (0.8, 0.95)
 assert not hasattr(cfg, "SAMPLE_TEMPERATURE") and not hasattr(cfg, "SAMPLE_TOP_P")
 assert cfg.H3_PAIRS == (("gemma4-12b-pt", "gemma4-12b-it"), ("gemma4-31b-pt", "gemma4-31b-it"))
 for k in EXPECT:
-    want = ("off",) if k.endswith("-pt") else ("off", "on")
+    want = ("off",) if k.endswith("-pt") else ("off", "on", "off_nocot")
     assert cfg.thinking_modes_for(k) == want, k
 assert replace(cfg, THINKING_MODES=("on",)).thinking_modes_for("gemma4-12b-pt") == ("off",)
-for bad in ({"GEN_BACKEND": "tgi"}, {"THINKING_MODES": ("off", "maybe")}, {"THINKING_MODES": ()}):
+for bad in ({"GEN_BACKEND": "tgi"}, {"THINKING_MODES": ("off", "maybe")}, {"THINKING_MODES": ("off", "nocot")}, {"THINKING_MODES": ()}):
     try:
         replace(cfg, **bad)
         raise SystemExit(f"Config accepted {bad}")

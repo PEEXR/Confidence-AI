@@ -137,6 +137,15 @@ def _agg(cells: list[dict]) -> dict:
             "sec_per_completion": (w / n) if n else None}
 
 
+def tier_has_mode(tier_params: dict, mode: str) -> bool:
+    """Mirror of the pipeline's `mode_applies`: the third arm `off_nocot` runs on CoT tiers only
+    (`tier_params["cot"]`, from `stage_params_from_pipeline`; a tier without the key is taken to be
+    a CoT tier iff it is in the reasoning family); off / on run on every tier."""
+    if mode != "off_nocot":
+        return True
+    return bool(tier_params.get("cot", tier_params.get("family") == "reasoning"))
+
+
 def project_hours(cells: list[dict], params: dict, model: str, mode: str, budget) -> dict | None:
     """GPU-hours for one (model, mode, budget) over the whole grid.
 
@@ -148,6 +157,12 @@ def project_hours(cells: list[dict], params: dict, model: str, mode: str, budget
     family's mean, capped at that tier's hard limit (max_new + budget when thinking on) - an UPPER bound,
     flagged in `assumed_families`."""
     mine = [c for c in cells if c["model"] == model and c["mode"] == mode and c.get("budget") == budget]
+    proxy = None
+    if not mine and mode == "off_nocot":
+        # Not benchmarked: the thinking-off cells are an upper bound (same decoding, but they still
+        # carry the REASONING line that off_nocot drops).
+        mine = [c for c in cells if c["model"] == model and c["mode"] == "off" and c.get("budget") is None]
+        proxy = "off"
     if not mine:
         return None
     pooled = _agg(mine)
@@ -161,6 +176,8 @@ def project_hours(cells: list[dict], params: dict, model: str, mode: str, budget
     assumed = set()
     per_tier = {}
     for t, ts in params["tiers"].items():
+        if not tier_has_mode(ts, mode):
+            continue
         f = ts["family"]
         cap = ts["max_new"] + (budget if (mode == "on" and budget) else 0)
         if f in fams:
@@ -177,7 +194,7 @@ def project_hours(cells: list[dict], params: dict, model: str, mode: str, budget
         per_tier[t] = {"completions": comps, "mean_tokens": mt, "hours_tokens": h_tok, "hours_wall": h_wall}
     return {"model": model, "mode": mode, "budget": budget, "tok_per_s": pooled["tok_per_s"],
             "hours_tokens": hours_tok, "hours_wall": hours_wall, "assumed_families": sorted(assumed),
-            "per_tier": per_tier}
+            "per_tier": per_tier, "proxy_for": proxy}
 
 
 def project_all(cells: list[dict], params: dict, models: list[str], supports_thinking: dict | None = None) -> list[dict]:
@@ -187,15 +204,22 @@ def project_all(cells: list[dict], params: dict, models: list[str], supports_thi
     rows = []
     for m in models:
         off = project_hours(cells, params, m, "off", None)
+        # third arm (CoT tiers only; thinking-capable models only, i.e. those with thinking-on cells)
+        nocot = (project_hours(cells, params, m, "off_nocot", None)
+                 if any(c["model"] == m and c["mode"] == "on" for c in cells) else None)
         for b in budgets or [None]:
             on = project_hours(cells, params, m, "on", b)
             if on is None and off is None:
                 continue
-            tot = (on["hours_tokens"] if on else 0.0) + (off["hours_tokens"] if off else 0.0)
-            totw = (on["hours_wall"] if on else 0.0) + (off["hours_wall"] if off else 0.0)
+            tot = ((on["hours_tokens"] if on else 0.0) + (off["hours_tokens"] if off else 0.0)
+                   + (nocot["hours_tokens"] if nocot else 0.0))
+            totw = ((on["hours_wall"] if on else 0.0) + (off["hours_wall"] if off else 0.0)
+                    + (nocot["hours_wall"] if nocot else 0.0))
             rows.append({"model": m, "budget": b,
                          "hours_on": on["hours_tokens"] if on else None,
                          "hours_off": off["hours_tokens"] if off else None,
+                         "hours_off_nocot": nocot["hours_tokens"] if nocot else None,
+                         "off_nocot_proxy": bool(nocot and nocot.get("proxy_for")),
                          "hours_total": tot, "hours_total_wall_method": totw,
                          "assumed_families": sorted(set((on or {}).get("assumed_families", []))
                                                     | set((off or {}).get("assumed_families", [])))})
@@ -289,8 +313,9 @@ def stage_params_from_pipeline(P, cfg, args) -> dict:
         "n_pilot": cfg.N_PILOT, "n_agreement": cfg.N_AGREEMENT, "n_per_cell": cfg.N_PER_CELL,
         "n_samples": args.n_samples, "verbal_formats": fmts,
         "committed_frac": args.committed_frac, "c_pass_frac": args.c_pass_frac,
-        "tiers": {t: {"family": P.TIER_SPECS[t]["family"], "max_new": P.TIER_SPECS[t]["max_new_tokens"]}
-                  for t in P.TIER_SPECS},
+        "tiers": {t: {"family": P.TIER_SPECS[t]["family"], "max_new": P.TIER_SPECS[t]["max_new_tokens"],
+                      "cot": bool(P.TIER_SPECS[t]["cot"])} for t in P.TIER_SPECS},
+        "thinking_modes": list(cfg.THINKING_MODES),
         "n_cfg_tiers": len(cfg.active_tiers()),
     }
 
@@ -334,9 +359,13 @@ def worker_main(args) -> int:
         modes = [("on", b) for b in args.budgets] if spec0["supports_thinking"] else []
         if (not args.no_off) or not modes:
             modes.append(("off", None))
+        if spec0["supports_thinking"] and not args.no_off and "off_nocot" in cfg0.THINKING_MODES:
+            modes.append(("off_nocot", None))       # third arm: CoT tiers only (below)
         for mode, budget in modes:
             cfg = replace(cfg0, MAX_THINKING_TOKENS=int(budget)) if budget else cfg0
             for tier in args.tiers:
+                if not P.mode_applies(mode, tier):
+                    continue
                 items = bank[tier][: args.n_items]
                 tspec = P.TIER_SPECS[tier]
                 prompts = [P.build_prompt("SAMPLE", it["question"], tspec, lm.spec, lm.tokenizer, cfg, mode)
@@ -404,15 +433,16 @@ def render_markdown(cells: list[dict], proj: list[dict], assumptions: list[str],
     L += ["", "## Peak VRAM (nvidia-smi, MiB, whole device)", ""]
     L += [f"- {m}: {v}" for m, v in peaks.items()] or ["- (none)"]
     L += ["", "## Projected GPU-hours, full run (benchmarked models only)", "",
-          "| model | MAX_THINKING_TOKENS | hours on | hours off | total (tokens method) | total (wall method) | assumed families |",
-          "|---|---|---|---|---|---|---|"]
+          "| model | MAX_THINKING_TOKENS | hours on | hours off | hours off_nocot (C tiers) | total (tokens method) | total (wall method) | assumed families |",
+          "|---|---|---|---|---|---|---|---|"]
     for r in proj:
         L.append(f"| {r['model']} | {r['budget'] or '-'} | {_fmt(r['hours_on'], 1)} | {_fmt(r['hours_off'], 1)} | "
+                 f"{_fmt(r.get('hours_off_nocot'), 1)}{' (proxy: off)' if r.get('off_nocot_proxy') else ''} | "
                  f"{_fmt(r['hours_total'], 1)} | {_fmt(r['hours_total_wall_method'], 1)} | "
                  f"{','.join(r['assumed_families']) or '-'} |")
     for b in sorted({r["budget"] for r in proj if r["budget"]}):
         tot = sum(r["hours_total"] for r in proj if r["budget"] == b)
-        L.append(f"| **sum of benchmarked models** | {b} | | | **{tot:.1f}** | | |")
+        L.append(f"| **sum of benchmarked models** | {b} | | | | **{tot:.1f}** | | |")
     L += ["", "## Assumptions", ""] + [f"- {a}" for a in assumptions]
     if failed:
         L += ["", "## Failed workers", ""] + [f"- {f}" for f in failed]
@@ -444,7 +474,10 @@ def aggregate(results: list[dict], args) -> tuple[dict, str]:
         "the wall method uses measured sec/completion and includes forcing overhead.",
         "tok/s counts FINAL generated ids; tokens that Call 1 generated beyond the budget cut are discarded and "
         "not counted (under-states raw decode speed on forced rows).",
-        "Thinking-on and thinking-off are both run for every benchmarked model (PT checkpoints: off only, not benchmarked).",
+        "Thinking-on and thinking-off are both run for every benchmarked model (PT checkpoints: off only, not benchmarked). "
+        "The third arm off_nocot (thinking off, REASONING line suppressed; PLAN_v4 §3.4) runs on the CoT tiers only: "
+        "its hours are charged on those tiers (n tiers with cot=True), at the measured off_nocot throughput, or at the "
+        "thinking-off numbers (an upper bound, flagged 'proxy: off') when it was not benchmarked.",
         "Not included: the 7 other checkpoints (0.8B-12B, PT), HF extraction, grading/NLI, probes, model load time "
         "(add roughly 10-20% overhead).",
         "Peak VRAM is the device-level nvidia-smi peak (vLLM runs its engine in a separate process, so torch's "

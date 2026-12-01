@@ -184,6 +184,24 @@ from pipeline-inserted ones.
   trace. On C-tiers, the H5 contrast is therefore "short prompted CoT (off)
   vs. native thinking (on)". On R-tiers there is no prompted CoT in either
   mode.
+- **Third arm `off_nocot` (added after the first GPU smoke run).** Because of
+  the line above, on C-tiers the H5 on − off contrast changes two things at
+  once (brief prompted CoT → long native thinking), and Qwen's `pre_think`
+  prefix differs between the modes there (the smoke run measured `pre_think`
+  cosine on vs off of 0.72–0.85 on C2/C4, against ≥ 0.999 on R1). The design
+  above is kept, and a third mode is added: **`off_nocot`** = thinking off
+  (same chat-template kwargs as `off`, the empty thought block stays in the
+  prompt) with the `REASONING:` line suppressed, i.e. exactly the `on`
+  prompt's user turn with thinking disabled. It runs on **C-tiers only** (on
+  R-tiers it would equal `off`) and on **IT / Qwen models only** (`THINKING_MODES`
+  default `("off", "on", "off_nocot")`; `Config.thinking_modes_for` filters
+  the model, `mode_applies` / `Config.tiers_for_mode` the tier). Everywhere
+  else it behaves as thinking off: no thinking budget, no budget forcing, the
+  off rules of `split_thinking` / `visible_answer_span`, `pre_think` and
+  `post_think` as in `off` (the prefilled empty block's close token). Raw and
+  activation files are keyed by the mode, so it has disjoint files. For Qwen
+  the prefix through the assistant header is byte-identical between `on` and
+  `off_nocot`.
 - Verbal confidence is elicited after the thought block, in the same order
   as v3: A/B `ANSWER → CONFIDENCE`, C `DECISION → ANSWER`. Parsing reads
   only the visible text after the close token.
@@ -243,15 +261,18 @@ truncation would remove the close token.
 
 **Identity of `pre_think` across modes.**
 - For Qwen3.5 and Qwen3.8 (at `reasoning_effort="medium"`) the prefix up
-  to `pre_think` is byte-identical in both modes **on the retrieval tiers
+  to `pre_think` is byte-identical in `off` and `on` **on the retrieval tiers
   (R1–R3) only**. On the CoT tiers (C2–C4) the user turn differs, because the
   `REASONING:` instruction is suppressed when thinking is on (§3.4); the
   first GPU smoke run confirmed it (`pre_think` cosine on vs off ≥ 0.999 on
   R1, 0.72–0.85 on C2/C4). On C-tiers the `pre_think` on − off difference
   therefore includes the effect of that instruction, like the Gemma caveat
-  below. Under causal attention the `pre_think`
-  activations must then be identical up to batching numerics. This is
-  pre-registered as a **pipeline positive control** (§7, Gate 5).
+  below. There the identical-prompt pair is **`off_nocot` vs `on`** (§3.4):
+  byte-identical prefix. So the identity check covers R1–R3 (`off` vs `on`)
+  and C2–C4 (`off_nocot` vs `on`); the pair compared is recorded per cell.
+  Under causal attention the `pre_think` activations must be identical up to
+  batching numerics. This is pre-registered as a **pipeline positive
+  control** (§7, Gate 5).
 - For Gemma 4, `<|think|>` is in the system prompt when thinking is on, so
   the prefix differs. Any `pre_think` on − off difference on Gemma includes
   the effect of that control token.
@@ -339,7 +360,11 @@ H0, H2 and H4 keep their v3 statements and pass rules, applied per
   confidence on reasoning tiers, and has little effect on retrieval tiers.
 - **Unit.** Paired item-level differences Δ = on − off, same model and same
   item, IT/Qwen models only. Only items with valid rows in both modes are
-  used.
+  used. The primary contrast, estimators, predictions and pass rule below are
+  unchanged by the third arm. On C-tiers the contrast is worded as **native
+  thinking beyond brief prompted CoT** (`off` already carries the 3-sentence
+  `REASONING:` line, §3.4); the decomposition below separates the two
+  components and is secondary.
 - **Pre-registered directional predictions:**
 
 | ID | Quantity | Reasoning tiers (C2–C4) | Retrieval tiers (R1–R3) |
@@ -371,6 +396,23 @@ H0, H2 and H4 keep their v3 statements and pass rules, applied per
 - **Falsified if.** Every subtest's CI on reasoning tiers includes 0 or
   points the wrong way, or the reasoning and retrieval Δs are
   indistinguishable.
+
+**H5 decomposition (secondary, descriptive; reported, not tested for a
+verdict).** On C-tiers, with the third arm `off_nocot` (§3.4), per model and
+pooled, paired per item:
+- Δ_cot = off − off_nocot (effect of the brief prompted CoT);
+- Δ_native = on − off (native thinking beyond brief CoT; this is H5 itself,
+  not re-derived);
+- Δ_total = on − off_nocot (thinking vs no reasoning).
+
+Quantities: accuracy, verbal Murphy resolution, probe AUROC at `post_think`
+and at `pre_think` (both on `trace_correct`, test split), computed with H5's
+own estimators (same cluster bootstrap over items, same statistics). Holm
+runs within each scope over the contrast × quantity family (12 tests). No
+direction is predicted, there is no pass rule, and the H5 verdict does not
+read it. Output: `derived/h5_thinking_effect.json` under `decomposition`,
+table `t16b_h5_decomposition`, figure `fig9_h5_decomposition`. On identical
+item sets Δ_total = Δ_cot + Δ_native exactly for accuracy.
 
 **H5 implementation notes** (choices the card does not pin down; code:
 `test_h5`).
@@ -408,9 +450,11 @@ H0, H2 and H4 keep their v3 statements and pass rules, applied per
 - **Gate 3 (amended):** the `p0` negative control is blocking on both taps.
 - **Gate 5 — thinking pipeline validity (new, Phase 5A):**
   1. Qwen3.5 and Qwen3.8 `pre_think` activations are identical across modes
-     on R1–R3, judged by minimum row cosine ≥ **[5A]** (primary; bf16 batching
-     moves single elements by ~0.1 at depth while vectors stay parallel) and
-     max absolute difference (secondary).
+     on R1–R3 (`off` vs `on`) and on C2–C4 (`off_nocot` vs `on`, whose
+     prompts are identical), judged by minimum row cosine ≥ **[5A]** (primary;
+     bf16 batching moves single elements by ~0.1 at depth while vectors stay
+     parallel) and max absolute difference (secondary). The pair compared is
+     reported per cell.
   2. The close token is found in ≥ 99% of thinking-on rows, counting
      forced-close rows.
   3. vLLM / HF log-probability parity (§4).
@@ -423,7 +467,7 @@ H0, H2 and H4 keep their v3 statements and pass rules, applied per
 |---|---|---|---|
 | E0 | Question bank build + leakage check + grader regression tests (5 `prod500` Gate 1 failures) + 50-row spot check on C3/C4 | data quality | Gate 1 |
 | E1 | Format agreement per thinking mode | H0, H5c | Gate 2 |
-| E2 | Main run: all signals across models × tiers × modes | H1, H2, H4, H5 | — |
+| E2 | Main run: all signals across models × tiers × modes (IT / Qwen: `off`, `on`, and `off_nocot` on C-tiers; PT: `off`) | H1, H2, H4, H5 (+ H5 decomposition) | — |
 | E3 | Forced-answer companion | H2 | — |
 | E4 | Dual-tap 21-percentile probe sweep | H4, H5d–f | Gate 3 |
 | E5 | Gemma 4 PT elicitation (pilot) | infra | Gate 4 |
@@ -436,7 +480,7 @@ Per cell: accuracy and `in_band`, `forced_close_rate`,
 `answer_truncated_rate`, loop rate, `unexpected_thought_block` rate (Gemma,
 thinking off), `pct_unanimous`, cells tripping the class-balance guard,
 `p0` AUROC on both taps, Gemma PT distinct verbal values, logprob parity
-(MAE, Spearman), projected GPU-hours. The full run does not start until
+(MAE, Spearman), projected GPU-hours (including the `off_nocot` arm on C-tiers). The full run does not start until
 this is reviewed and the **[5A]** values are filled in and committed.
 
 ## 10. Standing risks

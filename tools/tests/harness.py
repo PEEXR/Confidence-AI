@@ -46,7 +46,8 @@ SKIP_CLASSES = {"NLIGrader", "ActivationTap", "LoadedModel", "Checkpoint", "RunL
 NEED_ASSIGN = {"BUCKETS", "BUCKET_FIXED_VALUES", "LABEL_FREE_FORMATS", "VERBAL_FORMATS",
                "SIGNALS", "QUADRANT_TAXONOMY", "QUADRANT_LABELS", "TIER_SPECS", "MODEL_SPECS",
                "BET_GAIN", "BET_LOSS", "MATH_SUBS", "ARTICLES", "PUNCT_RE",
-               "_MATH_WRAP_RE", "_MATH_VAR_ASSIGN_RE", "_SIMPLE_FRAC_RE"}
+               "_MATH_WRAP_RE", "_MATH_VAR_ASSIGN_RE", "_SIMPLE_FRAC_RE",
+               "THINKING_MODE_NAMES", "DECOMP_CONTRASTS", "DECOMP_QUANTITIES"}
 for node in tree.body:
     try:
         if isinstance(node, (ast.Assign, ast.AnnAssign)):
