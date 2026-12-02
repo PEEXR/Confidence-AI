@@ -19,6 +19,8 @@ All commands run from the repo root in a shell. Molab notebooks are marimo, whic
 
 ## 1. Environment (each session)
 
+Shortcut: `tools/molab_bootstrap.sh <hf repo ids...>` does all of this (clone, venv with the pinned versions below, FlashInfer kernels from FlashInfer's own index, parallel weight downloads) and is safe to re-run. About 8 minutes on Molab for the three 27-31B checkpoints (~600 MB/s). Molab deletes files over 1 GB at shutdown and stops notebooks idle for 90 minutes (12 hours max), so weights are re-downloaded each session and outputs must be copied off the box before it stops.
+
 ```bash
 git clone -b feat/reasoning-extension https://github.com/PEEXR/Confidence-AI.git && cd Confidence-AI
 export CODE_SHA=$(git rev-parse HEAD)          # pipeline records it in provenance; do not skip
