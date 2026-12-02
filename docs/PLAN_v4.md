@@ -207,6 +207,7 @@ from pipeline-inserted ones.
   length instruction is itself reported per model and tier (median visible
   length, share > 448 tokens). On R-tiers there is no prompted CoT in either
   mode.
+- PT/base generations stop at the next few-shot `\nQuestion:` boundary; text after it was never used.
 - **Third arm `off_nocot` (added after the first GPU smoke run).** Because of
   the line above, on C-tiers the H5 on − off contrast changes two things at
   once (prompted visible CoT → native thinking), and Qwen's `pre_think`

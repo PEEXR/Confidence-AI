@@ -127,6 +127,7 @@ tier logs a `tier_short` event rather than silently under-delivering.
 | `BATCH_SIZE_CAP` | `256` | Ceiling for the autosizer. Raise on a 96 GB card. |
 | `GEN_TEMPERATURE` | `0.8` | Renamed from `SAMPLE_TEMPERATURE`. Used by **every** generation stage (pilot, verbal, forced, sample) in both thinking modes — no greedy pass (PLAN_v4 §3.1). **Asserted ≥ 0.7** by the sample stage — T=0 gives entropy 0 always (PLAN §5). |
 | `GEN_TOP_P` | `0.95` | Renamed from `SAMPLE_TOP_P`; same scope as `GEN_TEMPERATURE`. |
+| _(base / PT stop rule)_ | `BASE_STOP_STRINGS = ("\nQuestion:",)` | Module constant, not a `Config` field. PT/base generations stop at the next few-shot `\nQuestion:` boundary (vLLM `stop=`, HF `stop_strings=`; ids/logprobs trimmed to match); chat models get no stop string. |
 | `GREEDY_TEMPERATURE` | `0.0` | **EXTRACT stage only**; Phase 3 replaces EXTRACT with reuse of `sample[0]` and removes this field. |
 
 Seeding (HF path): each item has a deterministic seed

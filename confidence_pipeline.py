@@ -3165,6 +3165,40 @@ def forcing_suffix_ids(tokenizer, spec: dict) -> tuple[list[int], int, int]:
     return app, cid, app.index(cid)
 
 
+# Base / PT models are prompted few-shot, so after their own answer block they invent the next
+# "Question:" block until the token cap; generation stops at that boundary.
+BASE_STOP_STRINGS = ("\nQuestion:",)
+
+
+def trim_at_stop(tokenizer, ids, stops=BASE_STOP_STRINGS, lps=None):
+    """Cut a generated id list (and its aligned per-token `lps`) before the first stop string.
+
+    Returns (ids, lps, hit). Keeps the longest token prefix whose decode does not reach the stop
+    string, so the stored ids and text never contain it or anything after it. Needed because
+    vLLM trims only the TEXT at a stop string: `token_ids` still carry the token(s) that completed
+    it (and HF generate() likewise keeps them). A token straddling the boundary (a merged
+    double newline) is dropped whole, so the decoded text may lose one trailing newline. Assumes prefix decodes
+    grow monotonically (true for the BPE/SentencePiece vocabularies used here).
+    """
+    ids = [int(x) for x in ids]
+    dec = lambda k: tokenizer.decode(ids[:k], skip_special_tokens=False)
+    text = dec(len(ids))
+    pos = min((i for i in (text.find(s) for s in stops) if i >= 0), default=-1)
+    if pos < 0:
+        return ids, lps, False
+    lo, hi = 1, len(ids)                       # smallest k whose decode contains the stop
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if any(s in dec(mid) for s in stops):
+            hi = mid
+        else:
+            lo = mid + 1
+    m = lo - 1
+    while m > 0 and len(dec(m)) > pos:
+        m -= 1
+    return ids[:m], (None if lps is None else list(lps[:m])), True
+
+
 def vllm_generate(lm, prompt_ids: list[list[int]], seeds: list[int], tier_max_new: int, n: int,
                   thinking_mode: str, want_lp: bool, cfg: Config) -> list[list[dict]]:
     """vLLM generation with budget forcing (PLAN_v4 §3.3). One entry per prompt,
@@ -3191,7 +3225,9 @@ def vllm_generate(lm, prompt_ids: list[list[int]], seeds: list[int], tier_max_ne
     def sp(seed: int, n_: int, max_tokens: int):
         return SamplingParams(temperature=cfg.GEN_TEMPERATURE, top_p=cfg.GEN_TOP_P, n=n_,
                               max_tokens=int(max_tokens), seed=int(seed), skip_special_tokens=False,
-                              logprobs=1 if want_lp else None, stop_token_ids=list(stop_ids))
+                              logprobs=1 if want_lp else None, stop_token_ids=list(stop_ids),
+                              **({} if spec["chat"] else dict(stop=list(BASE_STOP_STRINGS),
+                                                              include_stop_str_in_output=False)))
 
     def lp_row(c) -> "list | None":
         if not want_lp:
@@ -3225,7 +3261,12 @@ def vllm_generate(lm, prompt_ids: list[list[int]], seeds: list[int], tier_max_ne
         for ci, c in enumerate(out.outputs):
             ids = [int(x) for x in c.token_ids]
             fin = c.finish_reason
-            comp = dict(gen_ids=ids, lps=lp_row(c), finish_reason=fin, forced_close=False,
+            row_lp = lp_row(c)
+            if not spec["chat"]:
+                # vLLM trims the text at a stop string but keeps the token ids that completed it.
+                ids, row_lp, hit = trim_at_stop(tok, ids, BASE_STOP_STRINGS, row_lp)
+                fin = "stop" if hit else fin
+            comp = dict(gen_ids=ids, lps=row_lp, finish_reason=fin, forced_close=False,
                         answer_truncated=False, thinking_tokens=0)
             if on:
                 first = ids.index(close_id) if close_id in ids else None
@@ -3325,6 +3366,9 @@ def generate_batch(lm: LoadedModel, prompts: list[str], max_new_tokens: int,
     )
     if do_sample:
         gen_kwargs.update(temperature=float(temperature), top_p=float(top_p))
+    is_base = not lm.spec["chat"]
+    if is_base:                                      # stop at the next few-shot "Question:" block
+        gen_kwargs.update(stop_strings=list(BASE_STOP_STRINGS), tokenizer=tok)
     if seed is not None:
         torch.manual_seed(int(seed))                 # seeds CPU and all CUDA devices
     out = lm.model.generate(**enc, **gen_kwargs)
@@ -3348,10 +3392,15 @@ def generate_batch(lm: LoadedModel, prompts: list[str], max_new_tokens: int,
         rows = []
         for r in out[:, plen:].tolist():
             cut = next((t + 1 for t, x in enumerate(r) if x in stops), len(r))
-            rows.append(r[:cut])
+            r = r[:cut]
+            rows.append(trim_at_stop(tok, r)[0] if is_base else r)
         ids_out.extend(rows[i * n_return : (i + 1) * n_return] for i in range(len(prompts)))
     texts = [decode_generation(tok, row) for row in out[:, plen:]]
     stripped = tok.batch_decode(out[:, plen:], skip_special_tokens=True)
+    if is_base:                                      # stored text excludes the stop string and all after it
+        trimmed = [trim_at_stop(tok, row.tolist())[0] for row in out[:, plen:]]
+        texts = [decode_generation(tok, r) for r in trimmed]
+        stripped = [tok.decode(r, skip_special_tokens=True) for r in trimmed]
     grouped = [texts[i * n_return : (i + 1) * n_return] for i in range(len(prompts))]
     grouped_stripped = [stripped[i * n_return : (i + 1) * n_return] for i in range(len(prompts))]
     lp_grouped = ([logprobs[i * n_return : (i + 1) * n_return] for i in range(len(prompts))]

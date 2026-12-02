@@ -27,6 +27,7 @@ TESTS = [
     ("test_integration_fixes.py", "first end-to-end CPU run - EXTRA_MODEL_SPECS handshake to child processes, SMOKE entropy minimum"),
     ("test_parse_fallback.py", "PLAN_v4 3.4 bare-answer parse fallback - answer-only variants, parse_mode in graded rows, t17 bare_rate"),
     ("test_5a_tools.py", "reasoning extension Phase 5A - GPU tooling CPU logic: bench projection arithmetic, parity metrics + boundaries, CLI/worker commands"),
+    ("test_base_stop.py", "PLAN_v4 3.4 base/PT stop rule - stop strings on PT only, id/logprob trimming, finish_reason, parse on trimmed text"),
 ]
 fails = []
 

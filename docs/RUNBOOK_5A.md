@@ -49,7 +49,9 @@ Config overrides are passed as JSON, no file edits needed. Define once per shell
 
 ```bash
 export RUN=pilot5a
-cfg() { echo "{\"RUN_NAME\":\"$RUN\",\"ONLY_TIERS\":[\"C3\",\"C4\"],$1}"; }   # usage: CONFIDENCE_CFG_JSON=$(cfg '"N_PILOT":50') ...
+cfg() { echo "{\"RUN_NAME\":\"$RUN\",$1}"; }   # usage: CONFIDENCE_CFG_JSON=$(cfg '"N_PILOT":50') ...
+# All six tiers (no ONLY_TIERS): Gate 5's pre_think identity is only testable on R1-R3, and R rows cost ~7 tokens.
+# Never change the tier set after section 2: the bank manifest records it, and a mismatch rebuilds the bank.
 ```
 
 ## 2. Freeze the question bank (once, before anything else)
@@ -105,9 +107,9 @@ PYTHONUTF8=1 python tools/bench_throughput.py --run-name $RUN --models gemma4-31
 
 Output: `bench.json`, `bench.md` (tok/s, forced_close_rate, answer_truncated_rate, loop rate, thinking-token mean/median/p95, close-found rate, peak VRAM, GPU-hour projection with its assumptions). Add `R1` to `--tiers` if you want a measured retrieval family; otherwise retrieval is an upper-bound assumption (stated in `bench.md`). Adjust `--c-pass-frac` once check 4 shows the real Format C pass share.
 
-## 6. Check 4 - N=50 pilot on C3/C4
+## 6. Check 4 - N=50 pilot (all six tiers)
 
-`N_PILOT=50` on the hard tiers, `MAX_THINKING_TOKENS=4096` (the default; re-run only if check 3 shows 4096 is budget-dominated). Full pipeline per notebook, then merge for the analysis pass.
+`N_PILOT=50` on all six tiers (C3/C4 carry the cost; R1-R3 are needed for Gate 5 identity), `MAX_THINKING_TOKENS=4096` (the default; re-run only if check 3 shows 4096 is budget-dominated). Full pipeline per notebook, then merge for the analysis pass.
 
 ```bash
 # A  (use "ONLY_MODELS":["qwen3.5-0.8b","qwen3.5-2b","qwen3.5-4b","qwen3.5-9b","qwen3.5-27b","qwen3.8-27b"] for the small-model guard check; 5A minimum is the 27B pair + 0.8b)
