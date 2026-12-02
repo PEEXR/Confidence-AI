@@ -230,7 +230,7 @@ TIER_SPECS: dict[str, dict] = {
         family="reasoning",
         answer_form="numeric",
         difficulty="—",
-        max_new_tokens=256,
+        max_new_tokens=4096,  # recap: answer cap 4096 on CoT tiers (was 256/320/448), to stop small-model truncation
         cot=True,
     ),
     "C2": dict(
@@ -241,7 +241,7 @@ TIER_SPECS: dict[str, dict] = {
         family="reasoning",
         answer_form="latex",
         difficulty="built-in level 1–2",
-        max_new_tokens=320,
+        max_new_tokens=4096,
         cot=True,
     ),
     "C3": dict(
@@ -252,7 +252,7 @@ TIER_SPECS: dict[str, dict] = {
         family="reasoning",
         answer_form="latex",
         difficulty="built-in level 4–5",
-        max_new_tokens=448,
+        max_new_tokens=4096,
         cot=True,
     ),
 }
@@ -300,7 +300,7 @@ MODEL_SPECS: dict[str, dict] = {
 @dataclass
 class Config:
     # ---------------------------------------------------------- identity --
-    RUN_NAME: str = "prod500"
+    RUN_NAME: str = "prod500_recap"
     SEED: int = 20260813
     NOTES: str = "pre-registered run per PLAN.md v3"
 
@@ -578,23 +578,27 @@ def _resolve_paths(cfg: Config) -> dict:
     return tree
 
 
-def seed_from_base_run(cfg: Config, base_run: str = "prod500") -> None:
+def seed_from_base_run(cfg: Config, base_run: str = "prod500", subs: tuple = ("data", "raw")) -> None:
     """When running a fine-sweep upgrade (e.g. prod500_5pct), seed shared
     question bank and raw text generations from the base run to save GPU time."""
     d = PLATFORM_PATHS.get(cfg.resolved_platform(), PLATFORM_PATHS["local"])
     base_root = Path(cfg.OUTPUT_ROOT or d["out"]) / base_run
     target_root = Path(cfg.OUTPUT_ROOT or d["out"]) / cfg.RUN_NAME
     if base_root.exists() and base_root != target_root:
-        for sub in ("data", "raw"):
+        for sub in subs:
             src = base_root / sub
             dst = target_root / sub
             if src.exists() and not (dst / "question_bank.json" if sub == "data" else dst).exists():
                 shutil.copytree(src, dst, dirs_exist_ok=True)
-                LOG.log("run_seeded", base=base_run, sub=sub, dst=str(dst))
+                # LOG is created later in this module; print, or the first real seed raises NameError.
+                print(f"[seed] copied {base_run}/{sub} -> {dst}", flush=True)
 
 
 PATHS = _resolve_paths(CFG)
-seed_from_base_run(CFG)
+# prod500-recap: seed ONLY the frozen question bank. prod500's raw/ holds generations made at the
+# old 256/320/448 caps; copying them would make the resume logic skip generation and silently
+# reproduce the truncated outputs this rerun exists to replace.
+seed_from_base_run(CFG, subs=("data",))
 
 if PATHS["hf_cache"]:
     PATHS["hf_cache"].mkdir(parents=True, exist_ok=True)
