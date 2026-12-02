@@ -47,7 +47,7 @@ NS["LOG"] = _Log()
 
 # Cells 2-3 (registries, Config + helpers, CFG) and 6-8 (prompts, parsers) execute as-is.
 RANGES = [(line_of("# CELL 2 "), line_of("# CELL 4 ")), (line_of("# CELL 6 "), line_of("# CELL 8 "))]
-WANT = {"Checkpoint", "jsonl_read", "jsonl_append", "stage_grade", "raw_path", "cell_id",
+WANT = {"PROMPT_TOKEN_ALLOWANCE", "Checkpoint", "jsonl_read", "jsonl_append", "stage_grade", "raw_path", "cell_id",
         "VLLMModel", "assert_no_vllm_engine", "resolve_token_ids", "build_vllm_engine",
         "load_vllm_model", "load_model", "_VLLM_ENGINE_CREATED", "close_token_id", "open_token_id", "stop_ids_for",
         "prompt_token_ids", "visible_answer_span", "mean_visible_logprob", "call2_seed",
@@ -512,12 +512,12 @@ NS["IS_CHILD"] = False
 NS["PATHS"] = {"hf_cache": Path("/cache")}
 NS["_VLLM_ENGINE_CREATED"] = False
 NS["AutoTokenizer"] = types.SimpleNamespace(from_pretrained=lambda *a, **k: QWEN)
-cfgE = replace(Config(), SEED=7, VLLM_GPU_MEM_UTIL=0.85, VLLM_MAX_MODEL_LEN=4096)
+cfgE = replace(Config(), SEED=7, VLLM_GPU_MEM_UTIL=0.85, VLLM_MAX_MODEL_LEN=12288)
 lm = NS["load_vllm_model"]("qwen3.5-0.8b", cfgE)
 kw = FakeLLM.last_kwargs
 check("engine kwargs", kw["model"] == "Qwen/Qwen3.5-0.8B" and kw["dtype"] == "bfloat16" and kw["seed"] == 7
       and kw["logprobs_mode"] == "raw_logprobs" and kw["limit_mm_per_prompt"] == {"image": 0, "video": 0}
-      and kw["gpu_memory_utilization"] == 0.85 and kw["max_model_len"] == 4096
+      and kw["gpu_memory_utilization"] == 0.85 and kw["max_model_len"] == 12288
       and kw["max_num_seqs"] == 256   # vLLM default 1024 exceeded Qwen3.5-27B's Mamba cache on Molab
       and kw["enable_prefix_caching"] is True and kw["download_dir"].replace("\\", "/") == "/cache/hub", kw)
 check("loaded spec carries resolved close id and stop ids",
@@ -535,6 +535,26 @@ except RuntimeError:
 check("a second engine in one process raises", bad)
 check("NLI grader load is guarded", "assert_no_vllm_engine(\"the NLI grader\")" in SRC)
 check("vllm is only imported lazily", not re.search(r"^(import vllm|from vllm)", SRC, re.M))
+
+# answer caps and context length (CoT answer cap = thinking budget; PLAN_v4 §3.4)
+print("N. answer caps and VLLM_MAX_MODEL_LEN")
+check("C2-C4 answer cap is 4096", all(TIER_SPECS[t]["max_new_tokens"] == 4096 for t in ("C2", "C3", "C4")))
+check("R1-R3 answer cap stays 32", all(TIER_SPECS[t]["max_new_tokens"] == 32 for t in ("R1", "R2", "R3")))
+cd = Config()
+need = NS["PROMPT_TOKEN_ALLOWANCE"] + cd.MAX_THINKING_TOKENS + max(t["max_new_tokens"] for t in TIER_SPECS.values())
+check("VLLM_MAX_MODEL_LEN covers prompt allowance + thinking + largest cap", cd.VLLM_MAX_MODEL_LEN >= need,
+      (cd.VLLM_MAX_MODEL_LEN, need))
+try:
+    replace(Config(), VLLM_MAX_MODEL_LEN=8192); bad = False
+except ValueError:
+    bad = True
+check("Config rejects a VLLM_MAX_MODEL_LEN too small for thinking-on", bad)
+check("hf backend skips the context-length check", replace(Config(), GEN_BACKEND="hf", VLLM_MAX_MODEL_LEN=4096).GEN_BACKEND == "hf")
+try:
+    NS["vllm_generate"](lmq, [[1] * 4000], [1], 4096, 1, "on", False, cd); bad = False
+except ValueError as e:
+    bad = "VLLM_MAX_MODEL_LEN" in str(e)
+check("vllm_generate fails fast when prompt + generation exceeds max_model_len", bad)
 
 print()
 if fails:

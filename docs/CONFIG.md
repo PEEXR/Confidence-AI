@@ -143,11 +143,11 @@ seeds per request.
 | Field | Default | Notes |
 |---|---|---|
 | `THINKING_MODES` | `("off", "on")` | Modes to run. `Config.thinking_modes_for(model)` filters to `("off",)` for models with `supports_thinking=False` (the PT checkpoints). Validated to a non-empty subset of `off`/`on`. |
-| `MAX_THINKING_TOKENS` | `4096` | Thinking budget (frozen from {2048, 4096} at Phase 5A). vLLM backend: Call 1 gets `MAX_THINKING_TOKENS + max_new_tokens(tier)`; the HF backend only widens `max_new_tokens` by it (no forcing). |
+| `MAX_THINKING_TOKENS` | `4096` | Thinking budget (frozen from {2048, 4096} at Phase 5A). vLLM backend: Call 1 gets `MAX_THINKING_TOKENS + max_new_tokens(tier)` (C2-C4 answer cap is 4096 = the thinking budget, R1-R3 32); the HF backend only widens `max_new_tokens` by it (no forcing). |
 | `BUDGET_FORCING` | `True` | vLLM backend only (PLAN_v4 §3.3): if the close token (a single id) is not within the first `MAX_THINKING_TOKENS` generated ids, cut there, append newline + close token + newline, and run Call 2 for the answer. Records `forced_close`, `answer_truncated`, `finish_reason`. |
 | `GEN_BACKEND` | `"vllm"` | `vllm \| hf`; anything else raises. `hf` keeps the old generate() path (and `sequence_logprobs`, the Phase 5A parity reference). |
 | `VLLM_GPU_MEM_UTIL` | `0.90` | `vllm.LLM(gpu_memory_utilization=...)`. |
-| `VLLM_MAX_MODEL_LEN` | `8192` | `vllm.LLM(max_model_len=...)`; must cover prompt + `MAX_THINKING_TOKENS` + the tier's `max_new_tokens`. |
+| `VLLM_MAX_MODEL_LEN` | `10240` | `vllm.LLM(max_model_len=...)`; must cover prompt + `MAX_THINKING_TOKENS` + forcing suffix + the tier's `max_new_tokens` (4096 + 4096 on C2-C4 plus a prompt allowance of `PROMPT_TOKEN_ALLOWANCE=1536`). `Config` raises `ValueError` if it is smaller than allowance + thinking + the largest tier cap (vLLM backend), and `vllm_generate` raises if a batch's longest prompt would overflow it. |
 | `VLLM_MAX_NUM_SEQS` | `256` | `vllm.LLM(max_num_seqs=...)`. vLLM's default of 1024 fails on the Qwen3.5/3.8 hybrids: each in-flight sequence needs a linear-attention state block, and a 27B at 0.90 utilisation / 8192 tokens has ~628. |
 | `PHASE` | `"all"` | `data \| gen \| extract \| analysis \| all` (stage subsets: `gen` = pilot, band gate, verbal, forced, sample; `extract` = extract; `analysis` = grade ... report). With `GEN_BACKEND="vllm"`, `gen`/`all` are orchestrated: every phase, and in `gen` every model's pilot, band gate and main generation, runs in its own child process (`run_isolated`). Internal child phases `gen_pilot`, `band`, `gen_main` also validate. Not part of the config hash. Overridable by `--phase` on the command line. |
 

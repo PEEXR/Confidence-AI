@@ -169,6 +169,22 @@ behavioral signal is computed from.
 - If the close token appears within budget but the answer then hits the
   length limit, the row records `answer_truncated = True`.
 
+**Answer cap on CoT tiers.** `max_new_tokens` is **4096** on C2–C4 (equal
+to `MAX_THINKING_TOKENS`) and 32 on R1–R3. v3 used 320/448 on its CoT
+tiers. The cap was raised before the freeze on Phase 5A evidence
+(Molab, Dec 2026, 40 items × 5 samples per cell, cap 2048): with thinking
+off, the 27–31B models do not keep the `REASONING:` block short on MATH
+level 5 and AIME (median 160–350 tokens, 17–41% of answers > 448, 8–17%
+still writing at 2048). The answers between 448 and 2048 tokens nearly all
+parse and are 57–79% correct, so a 448 cap discarded mostly valid rows and
+lost both ANSWER and CONFIDENCE. With thinking on, Qwen3.8 post-think
+answers reach ~930 tokens (p99). Setting the answer cap equal to the
+thinking budget gives the `off` arm's visible reasoning the same room as
+the `on` arm's native trace. For comparability, the two v3 models that hit
+the old caps (Qwen2.5-0.5B/1.5B Instruct, cut mid-REASONING on 20–57% of
+CoT rows; 3B/7B stayed under 2%) are rerun on the v3 code with the same cap
+(branch `prod500-recap`, run `prod500_recap`); `prod500` itself is unchanged.
+
 `forced_close` is a covariate in every H5 model, and a pre-registered
 sensitivity analysis repeats H5 on `forced_close = False` rows only.
 **On forced-close rows the closing token was inserted by the pipeline, not
@@ -181,12 +197,17 @@ from pipeline-inserted ones.
 
 - The `REASONING: <at most 3 short sentences>` block (CoT tiers) is
   suppressed when thinking is on, so it does not compete with the native
-  trace. On C-tiers, the H5 contrast is therefore "short prompted CoT (off)
-  vs. native thinking (on)". On R-tiers there is no prompted CoT in either
+  trace. On C-tiers, the H5 contrast is therefore "prompted visible CoT (off)
+  vs. native thinking (on)". The instruction still asks for at most 3 short
+  sentences (unchanged from v3), but the 27–31B models do not comply on hard
+  math (§3.3), so `off` is prompted CoT of whatever length the model writes,
+  up to the 4096-token answer cap, not brief CoT. Non-compliance with the
+  length instruction is itself reported per model and tier (median visible
+  length, share > 448 tokens). On R-tiers there is no prompted CoT in either
   mode.
 - **Third arm `off_nocot` (added after the first GPU smoke run).** Because of
   the line above, on C-tiers the H5 on − off contrast changes two things at
-  once (brief prompted CoT → long native thinking), and Qwen's `pre_think`
+  once (prompted visible CoT → native thinking), and Qwen's `pre_think`
   prefix differs between the modes there (the smoke run measured `pre_think`
   cosine on vs off of 0.72–0.85 on C2/C4, against ≥ 0.999 on R1). The design
   above is kept, and a third mode is added: **`off_nocot`** = thinking off
@@ -362,7 +383,7 @@ H0, H2 and H4 keep their v3 statements and pass rules, applied per
   item, IT/Qwen models only. Only items with valid rows in both modes are
   used. The primary contrast, estimators, predictions and pass rule below are
   unchanged by the third arm. On C-tiers the contrast is worded as **native
-  thinking beyond brief prompted CoT** (`off` already carries the 3-sentence
+  thinking beyond prompted visible CoT** (`off` already carries the
   `REASONING:` line, §3.4); the decomposition below separates the two
   components and is secondary.
 - **Pre-registered directional predictions:**
@@ -400,8 +421,8 @@ H0, H2 and H4 keep their v3 statements and pass rules, applied per
 **H5 decomposition (secondary, descriptive; reported, not tested for a
 verdict).** On C-tiers, with the third arm `off_nocot` (§3.4), per model and
 pooled, paired per item:
-- Δ_cot = off − off_nocot (effect of the brief prompted CoT);
-- Δ_native = on − off (native thinking beyond brief CoT; this is H5 itself,
+- Δ_cot = off − off_nocot (effect of the prompted visible CoT);
+- Δ_native = on − off (native thinking beyond prompted CoT; this is H5 itself,
   not re-derived);
 - Δ_total = on − off_nocot (thinking vs no reasoning).
 

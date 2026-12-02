@@ -240,8 +240,8 @@ TIER_SPECS: dict[str, dict] = {
         family="reasoning",
         answer_form="latex",
         difficulty="built-in level 1–2",
-        max_new_tokens=320,
-        cot=True,
+        max_new_tokens=4096,         # C2-C4 answer cap = MAX_THINKING_TOKENS (PLAN_v4 §3.4): thinking-off
+        cot=True,                    # visible reasoning ran >448 tokens on 17-41% of MATH L5/AIME rows
     ),
     # qwedsacf/competition_math's single "train" split already pools all 12,500
     # MATH problems (the original 7,500 train + 5,000 test), so Level 5 alone
@@ -255,7 +255,7 @@ TIER_SPECS: dict[str, dict] = {
         family="reasoning",
         answer_form="latex",
         difficulty="built-in level 5",
-        max_new_tokens=448,
+        max_new_tokens=4096,         # see C2
         cot=True,
         exclude_prior_bank=True,
     ),
@@ -270,11 +270,15 @@ TIER_SPECS: dict[str, dict] = {
         family="reasoning",
         answer_form="numeric",
         difficulty="AIME 1983–2025 (integer 0–999)",
-        max_new_tokens=448,
+        max_new_tokens=4096,         # see C2
         cot=True,
         exclude_prior_bank=True,
     ),
 }
+
+# Generous upper bound on prompt tokens (system + instruction + longest question; few-shot is
+# base/thinking-off only). Used to validate VLLM_MAX_MODEL_LEN; same value as HF_GEN_MAX_PROMPT.
+PROMPT_TOKEN_ALLOWANCE = 1536
 
 # AIME 2025 (I and II, 15 items each), merged into tier C4.
 AIME_2025_SOURCES: list[tuple[str, str, str]] = [
@@ -499,7 +503,9 @@ class Config:
     BUDGET_FORCING: bool = True         # Call-1/Call-2 forcing (vLLM backend only; PLAN_v4 §3.3)
     GEN_BACKEND: str = "vllm"           # vllm | hf   (the HF path stays for parity checks)
     VLLM_GPU_MEM_UTIL: float = 0.90     # vllm.LLM(gpu_memory_utilization=...)
-    VLLM_MAX_MODEL_LEN: int = 8192      # vllm.LLM(max_model_len=...): prompt + MAX_THINKING + answer
+    # vllm.LLM(max_model_len=...): prompt + MAX_THINKING + forcing suffix + answer (4096 + 4096 on
+    # the CoT tiers). Validated in __post_init__ and per request in vllm_generate.
+    VLLM_MAX_MODEL_LEN: int = 10240
     # vllm.LLM(max_num_seqs=...). vLLM's default (1024) fails on the Qwen3.5/3.8 hybrid
     # models: every in-flight sequence needs one linear-attention (Mamba) state block, and
     # a 27B at VLLM_GPU_MEM_UTIL=0.90 / 8192 tokens has only ~628 (first Molab benchmark).
@@ -672,6 +678,14 @@ class Config:
         if bad or not self.THINKING_MODES:
             raise ValueError(f"THINKING_MODES must be a non-empty subset of {THINKING_MODE_NAMES}, "
                              f"got {self.THINKING_MODES!r}")
+        if self.GEN_BACKEND == "vllm":
+            need = (PROMPT_TOKEN_ALLOWANCE + self.MAX_THINKING_TOKENS
+                    + max(t["max_new_tokens"] for t in TIER_SPECS.values()))
+            if self.VLLM_MAX_MODEL_LEN < need:
+                raise ValueError(
+                    f"VLLM_MAX_MODEL_LEN={self.VLLM_MAX_MODEL_LEN} < {need} (= {PROMPT_TOKEN_ALLOWANCE} prompt "
+                    f"allowance + MAX_THINKING_TOKENS={self.MAX_THINKING_TOKENS} + largest tier max_new_tokens): "
+                    f"vLLM would reject thinking-on requests. Raise VLLM_MAX_MODEL_LEN.")
 
     def thinking_modes_for(self, model: str) -> tuple[str, ...]:
         """Modes to run for `model`: PT checkpoints have no thinking mode."""
@@ -3191,6 +3205,15 @@ def vllm_generate(lm, prompt_ids: list[list[int]], seeds: list[int], tier_max_ne
         return row
 
     max1 = tier_max_new + (budget if on else 0)
+    # vLLM rejects prompt + max_tokens > max_model_len; fail fast with a clear message instead.
+    # Call 2 (forced close) sends prompt + <= budget thinking ids + suffix, then tier_max_new more.
+    longest = max((len(ids) for ids in prompt_ids), default=0)
+    worst = longest + max1 + (len(forcing_suffix_ids(tok, spec)[0]) if force else 0)
+    if worst > cfg.VLLM_MAX_MODEL_LEN:
+        raise ValueError(
+            f"vllm_generate: longest prompt {longest} tokens + {max1} generation tokens"
+            f"{' + forcing suffix' if force else ''} = {worst} > VLLM_MAX_MODEL_LEN={cfg.VLLM_MAX_MODEL_LEN}. "
+            f"Raise VLLM_MAX_MODEL_LEN (or lower MAX_THINKING_TOKENS).")
     outs = lm.engine.generate([TokensPrompt(prompt_token_ids=list(ids)) for ids in prompt_ids],
                               [sp(sd, n, max1) for sd in seeds], use_tqdm=False)
     res: list[list] = [[None] * n for _ in prompt_ids]
