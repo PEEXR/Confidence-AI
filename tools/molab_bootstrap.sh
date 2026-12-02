@@ -42,8 +42,12 @@ done
 
 say "installing packages"
 uv pip install -q --python "$PY" \
-  "vllm==0.34.0" "transformers==5.22.2" accelerate "flash-linear-attention==0.6.0" "flashinfer-cubin==0.7.3" \
+  "vllm==0.34.0" "transformers==5.22.2" accelerate "flash-linear-attention==0.6.0" \
   datasets pandas scipy scikit-learn statsmodels matplotlib sympy
+# Precompiled FlashInfer kernels: not on PyPI, only on FlashInfer's own index. Without them vLLM
+# falls back to Triton attention (Gemma ~3x slower). The sampler stays off (VLLM_USE_FLASHINFER_SAMPLER=0
+# in build_vllm_engine) because its JIT needs nvcc, which Molab does not have.
+uv pip install -q --python "$PY" --no-deps --index-url https://flashinfer.ai/whl "flashinfer-cubin==0.7.3"
 # causal-conv1d does not build on sm_120 without nvcc; transformers uses its torch fallback (correct, slower HF extract).
 "$PY" -c "import vllm, transformers, torch, fla; print('versions', vllm.__version__, transformers.__version__, torch.__version__, fla.__version__, torch.cuda.get_device_name(0))"
 
