@@ -299,6 +299,20 @@ class VramSampler(threading.Thread):
         return self.peak
 
 
+# The throwaway-bank fallback shrinks these so the bank builds fast. The projection must still use the
+# real run's sizes, or every projected hour comes out ~N_PER_CELL_default/50 = 10x too small.
+FALLBACK_SIZE_FIELDS = ("N_PER_CELL", "N_PILOT", "N_AGREEMENT", "ONLY_TIERS")
+
+
+def projection_cfg(P, cfg, fallback: bool):
+    """cfg with the fallback's shrunken stage sizes reset to the pipeline's Config defaults."""
+    if not fallback:
+        return cfg
+    from dataclasses import fields, replace
+    defaults = {f.name: f.default for f in fields(P.Config) if f.name in FALLBACK_SIZE_FIELDS}
+    return replace(cfg, **defaults)
+
+
 def stage_params_from_pipeline(P, cfg, args) -> dict:
     import inspect
     fmts = ["A", "B", "C"]
@@ -348,7 +362,8 @@ def worker_main(args) -> int:
     result = {"model": args.model, "hf_id": spec0["hf_id"], "supports_thinking": spec0["supports_thinking"],
               "bank": str(bank_path), "bank_fallback": fallback, "cells": [], "n_items": args.n_items,
               "n_samples": args.n_samples, "budgets": args.budgets, "tiers": args.tiers,
-              "stage_params": stage_params_from_pipeline(P, cfg0, args), "error": None}
+              "stage_params": stage_params_from_pipeline(P, projection_cfg(P, cfg0, fallback), args),
+              "error": None}
     sampler = VramSampler()
     try:
         sampler.snap()

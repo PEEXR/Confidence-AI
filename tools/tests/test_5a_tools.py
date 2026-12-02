@@ -101,6 +101,24 @@ check("worker cmd round-trips through the parser", rt.worker and rt.model == "x"
 doc, md = B.aggregate([dict(model="m", cells=cells + cells_off, stage_params=P, error=None, vram_peak_mib_nvidia_smi=[90000])], a)
 check("aggregate writes projection + markdown", doc["projection"] and "Projected GPU-hours" in md and "Assumptions" in md)
 
+# ---------------------------------------------------------------- bench: fallback bank must not shrink the projection
+# Molab 5A: the gemma4-31b-it bench ran without --bank, built a throwaway bank with N_PER_CELL=50, and
+# projected 685 completions per cell instead of 6850 (hours 10x too small).
+import dataclasses as _dc, types as _types
+@_dc.dataclass(frozen=True)
+class _Cfg:
+    N_PER_CELL: int = 500
+    N_PILOT: int = 100
+    N_AGREEMENT: int = 100
+    ONLY_TIERS: tuple = ()
+    N_SAMPLES: int = 10
+_FP = _types.SimpleNamespace(Config=_Cfg)
+_small = _Cfg(N_PER_CELL=50, N_PILOT=10, N_AGREEMENT=10, ONLY_TIERS=("C3",), N_SAMPLES=7)
+_pc = B.projection_cfg(_FP, _small, True)
+check("fallback: projection uses production stage sizes",
+      (_pc.N_PER_CELL, _pc.N_PILOT, _pc.N_AGREEMENT, _pc.ONLY_TIERS) == (500, 100, 100, ()) and _pc.N_SAMPLES == 7, str(_pc))
+check("no fallback: cfg passes through unchanged", B.projection_cfg(_FP, _small, False) is _small)
+
 # ---------------------------------------------------------------- parity: metrics
 check("spearman monotone = 1, reversed = -1, tie-safe",
       abs(PC.spearman([1, 2, 3, 4], [10, 20, 30, 40]) - 1) < 1e-12 and abs(PC.spearman([1, 2, 3], [3, 2, 1]) + 1) < 1e-12
