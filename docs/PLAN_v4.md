@@ -174,11 +174,13 @@ to `MAX_THINKING_TOKENS`) and 32 on R1–R3. v3 used 320/448 on its CoT
 tiers. The cap was raised before the freeze on Phase 5A evidence
 (Molab, Dec 2026, 40 items × 5 samples per cell, cap 2048): with thinking
 off, the 27–31B models do not keep the `REASONING:` block short on MATH
-level 5 and AIME (median 160–350 tokens, 17–41% of answers > 448, 8–17%
-still writing at 2048). The answers between 448 and 2048 tokens nearly all
-parse and are 57–79% correct, so a 448 cap discarded mostly valid rows and
-lost both ANSWER and CONFIDENCE. With thinking on, Qwen3.8 post-think
-answers reach ~930 tokens (p99). Setting the answer cap equal to the
+level 5 and AIME (median 150–350 tokens; 17–41% of answers > 448 for
+Qwen3.5/3.8-27B and 11–22% for Gemma 4 31B-it; still writing at 2048:
+8–17.5% and 1.5–3.5%). Answers between 448 and 2048 tokens all parse and
+are 57–79% (Qwen) and 63% (Gemma) correct, so a 448 cap discarded mostly
+valid rows and lost both ANSWER and CONFIDENCE. With thinking on, 21–52%
+(Qwen3.8; p99 ~930 tokens) and 8.5–23.5% (Gemma; 95% of them correct) of
+post-think answers exceed 448. Setting the answer cap equal to the
 thinking budget gives the `off` arm's visible reasoning the same room as
 the `on` arm's native trace. For comparability, the two v3 models that hit
 the old caps (Qwen2.5-0.5B/1.5B Instruct, cut mid-REASONING on 20–57% of
